@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Phosphor
+GenericName=iPhone Backup
+Comment=Back up iPhones and iPads over Wi-Fi, on a schedule
+Exec=phosphor-linux-gui
+Icon=phosphor-linux
+Terminal=false
+Categories=Utility;System;Archiving;
+Keywords=iPhone;iPad;iOS;backup;Wi-Fi;
+StartupWMClass=phosphor-linux

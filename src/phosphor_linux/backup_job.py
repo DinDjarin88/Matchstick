@@ -1,0 +1,502 @@
+"""Running one backup.
+
+A backup always runs in its own process (``phosphor-linux backup … --json``). That keeps the
+window responsive, lets a run be cancelled by signalling the process, and means the app, the
+command line and the scheduled runner all drive exactly the same code. `run_backup` is what
+that process executes; `spawn_backup` is how another process starts one and follows it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import errno
+import json
+import os
+import shutil
+import signal
+import sys
+import time
+import traceback
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from phosphor_linux import backups, device, paths, store
+from phosphor_linux.backups import Health
+
+MODE_AUTO = "auto"  # incremental when a complete backup exists, otherwise the first full backup
+MODE_FULL = "full"
+MODE_INCREMENTAL = "incremental"
+MODES = (MODE_AUTO, MODE_FULL, MODE_INCREMENTAL)
+
+RECOVER_RUN_FULL = "run_full"
+RECOVER_DELETE_INCOMPLETE = "delete_incomplete_and_run_full"
+RECOVER_OPEN_SETTINGS = "open_settings"
+RECOVER_RETRY = "retry"
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_UNAVAILABLE = 2  # nothing wrong, the device or drive just is not there right now
+EXIT_CANCELLED = 130
+
+DETAIL_LINE_LIMIT = 20
+_ACTIVITY_BYTES = 1024 * 1024
+
+Emit = Callable[[dict[str, Any]], None]
+
+
+@dataclass
+class BackupRequest:
+    udid: str
+    root: Path
+    mode: str = MODE_AUTO
+    route: str = device.ROUTE_AUTO
+    discard_incomplete: bool = False
+    stall_timeout: float = 45 * 60  # seconds without any data from the device; 0 disables
+
+
+@dataclass
+class BackupOutcome:
+    ok: bool
+    title: str
+    message: str
+    details: str = ""
+    recovery: Optional[str] = None
+    cancelled: bool = False
+    retry_later: bool = False  # the device or drive was simply unavailable; try again soon
+    route: str = ""  # USB or Network, once connected
+    full: bool = False
+    udid: str = ""
+    path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "BackupOutcome":
+        known = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
+        known.setdefault("ok", False)
+        known.setdefault("title", "Backup Failed")
+        known.setdefault("message", "")
+        return cls(**known)
+
+    @property
+    def exit_code(self) -> int:
+        if self.ok:
+            return EXIT_OK
+        if self.cancelled:
+            return EXIT_CANCELLED
+        return EXIT_UNAVAILABLE if self.retry_later else EXIT_FAILED
+
+    @property
+    def summary(self) -> str:
+        return "Completed" if self.ok else ("Cancelled" if self.cancelled else self.message.split("\n")[0])
+
+
+def device_lock_path(udid: str) -> Path:
+    return paths.locks_dir() / f"{udid}.lock"
+
+
+def _wchar() -> Optional[int]:
+    """Bytes this process has written so far (Linux I/O accounting), or None when unavailable."""
+    try:
+        with open("/proc/self/io", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("wchar:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+class _Activity:
+    """Tracks when the device last gave us anything, so a silent run can be stopped."""
+
+    def __init__(self) -> None:
+        self.last = time.monotonic()
+        self._written = _wchar()
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
+
+    def idle_seconds(self) -> float:
+        # Progress messages can be minutes apart while one large file streams in, so bytes
+        # landing on disk also count as activity.
+        written = _wchar()
+        if written is not None and self._written is not None and written - self._written >= _ACTIVITY_BYTES:
+            self._written = written
+            self.touch()
+        return time.monotonic() - self.last
+
+
+def _failure(title: str, message: str, **extra: Any) -> BackupOutcome:
+    return BackupOutcome(ok=False, title=title, message=message, **extra)
+
+
+def _trim_details(text: str) -> str:
+    lines = [line for line in text.strip().splitlines() if line.strip()]
+    return "\n".join(lines[-DETAIL_LINE_LIMIT:])
+
+
+async def run_backup(request: BackupRequest, emit: Emit) -> BackupOutcome:
+    """Back up one device. Never raises for ordinary failures: the outcome says what happened."""
+    udid, root = request.udid, Path(request.root).expanduser()
+
+    def status(text: str) -> None:
+        emit({"event": "status", "text": text})
+
+    with store.file_lock(device_lock_path(udid), blocking=False) as locked:
+        if not locked:
+            return _failure(
+                "Backup Already Running",
+                "Another backup is already running for this device.",
+                retry_later=True,  # nothing is wrong; a schedule simply tries again at its next check
+                udid=udid,
+            )
+        state = {"created_here": False, "transferred": False}
+        try:
+            outcome = await _run_locked(request, root, emit, status, state)
+        except asyncio.CancelledError:
+            outcome = BackupOutcome(ok=False, title="Backup Cancelled", message="Cancelled", cancelled=True, udid=udid)
+        if not outcome.ok and state["created_here"] and not state["transferred"]:
+            if _remove_own_leftovers(udid, root):
+                status("Removed the unfinished backup folder.")
+        return outcome
+
+
+def _remove_own_leftovers(udid: str, root: Path) -> bool:
+    """Delete the folder a failed *first* backup left behind.
+
+    Only called when this run created the folder, so nothing that existed before is touched.
+    Left in place, the half-written folder would make every later run stop with "Incomplete
+    Backup Found" until someone cleared it by hand, which defeats an unattended schedule.
+    """
+    health, path = backups.metadata_health(udid, root)
+    if health is not Health.INCOMPLETE or path.is_symlink() or not path.is_dir():
+        return False
+    shutil.rmtree(path, ignore_errors=True)
+    return not path.exists()
+
+
+async def _run_locked(
+    request: BackupRequest, root: Path, emit: Emit, status: Callable[[str], None], state: dict[str, bool]
+) -> BackupOutcome:
+    udid = request.udid
+    target = str(backups.backup_path(udid, root))
+    status("Starting backup…")
+
+    ok, reason = backups.validate_backup_directory(root)
+    if not ok:
+        return _failure(
+            "Backup Folder Not Accessible",
+            reason or "Phosphor cannot read or write the selected backup folder.",
+            details=str(root),
+            recovery=RECOVER_OPEN_SETTINGS,
+            retry_later=backups.unmounted_volume_name(root) is not None,
+            udid=udid,
+            path=str(root),
+        )
+
+    health, health_path = backups.metadata_health(udid, root)
+    if health is Health.INCOMPLETE:
+        if request.discard_incomplete:
+            status("Removing the incomplete backup…")
+            try:
+                backups.delete_incomplete(udid, root, expected_path=health_path)
+            except backups.BackupError as exc:
+                return _failure("Incomplete Backup Found", str(exc), details=str(health_path), udid=udid, path=target)
+            health = Health.MISSING
+        else:
+            return _failure(
+                "Incomplete Backup Found",
+                "A previous backup for this device did not finish, so iOS may reject another backup in "
+                "this folder. Remove the incomplete folder, then run a full backup again.",
+                details=str(health_path),
+                recovery=RECOVER_DELETE_INCOMPLETE,
+                udid=udid,
+                path=str(health_path),
+            )
+
+    if request.mode == MODE_INCREMENTAL and health is Health.MISSING:
+        return _failure(
+            "Full Backup Required",
+            "No complete backup exists for this device yet. Run a full backup first; "
+            "later Wi-Fi backups can be incremental.",
+            details=target,
+            recovery=RECOVER_RUN_FULL,
+            udid=udid,
+            path=target,
+        )
+    full = request.mode == MODE_FULL or health is not Health.COMPLETE
+    state["created_here"] = health is Health.MISSING
+
+    route_used = ""
+    try:
+        status("Looking for the device…" if request.route != device.ROUTE_USB else "Connecting…")
+        async with device.open_lockdown(udid, request.route) as (lockdown, route_used):
+            answered = getattr(lockdown, "udid", None)
+            if answered and answered != udid:
+                # The backup is written to a folder named by the device. Refuse rather than let the
+                # checks above have looked at one folder while the data goes to another.
+                raise device.DeviceError(
+                    f"Expected device {udid} but {answered} answered. Refresh the device list and try again."
+                )
+            over = "Wi-Fi" if route_used == "Network" else "USB"
+            kind = "full" if full else "incremental"
+            emit({"event": "connected", "route": route_used, "full": full})
+            status(f"Backing up over {over} ({kind})…")
+            await _transfer(lockdown, root, full, request.stall_timeout, emit)
+            state["transferred"] = True
+    except asyncio.CancelledError:
+        raise
+    except _Stalled as exc:
+        return _failure(
+            "Backup Stopped",
+            f"The device sent nothing for {int(exc.minutes)} minutes, so the backup was stopped. "
+            "Unlock the device (it may be waiting for its passcode), keep it awake and on the "
+            "network, then try again.",
+            recovery=RECOVER_RETRY,
+            route=route_used,
+            full=full,
+            udid=udid,
+            path=target,
+        )
+    except device.DeviceError as exc:
+        return _failure(
+            "Device Not Available" if exc.retry_later else "Backup Failed",
+            exc.message,
+            details=exc.details,
+            recovery=RECOVER_RETRY,
+            retry_later=exc.retry_later and not route_used,
+            route=route_used,
+            full=full,
+            udid=udid,
+            path=target,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            return _failure(
+                "Disk Full",
+                f"This computer ran out of space in {root} while saving the backup. Free up space or "
+                "choose another backup folder in Settings.",
+                recovery=RECOVER_OPEN_SETTINGS,
+                route=route_used, full=full, udid=udid, path=target,
+            )
+        return _exception_failure(exc, route_used, full, udid, target)
+    except Exception as exc:
+        return _exception_failure(exc, route_used, full, udid, target)
+
+    health, health_path = backups.metadata_health(udid, root)
+    if health is Health.COMPLETE:
+        emit({"event": "progress", "percent": 100.0})
+        return BackupOutcome(
+            ok=True, title="Backup Complete", message="Backup complete",
+            route=route_used, full=full, udid=udid, path=target,
+        )
+    return _failure(
+        "Backup Metadata Incomplete",
+        "The backup finished, but its metadata on this computer is incomplete. Run a fresh full backup "
+        "with the device unlocked, over USB if you can.",
+        details=str(health_path),
+        recovery=RECOVER_RUN_FULL if health is Health.MISSING else RECOVER_DELETE_INCOMPLETE,
+        route=route_used, full=full, udid=udid, path=str(health_path),
+    )
+
+
+def _exception_failure(exc: BaseException, route: str, full: bool, udid: str, target: str) -> BackupOutcome:
+    message, retry_later = device.describe_exception(exc)
+    lower = f"{type(exc).__name__} {exc}".lower()
+    recovery = RECOVER_RETRY
+    if type(exc).__name__ == "InvalidBackupError" or "mberrordomain/205" in lower or "cannot parse a null" in lower:
+        recovery = RECOVER_DELETE_INCOMPLETE
+    details = _trim_details("".join(traceback.format_exception_only(type(exc), exc)))
+    return _failure(
+        "Backup Failed", message, details=details, recovery=recovery,
+        # Losing the link mid-transfer is a real failure of this run, not "device absent".
+        retry_later=False if route else retry_later,
+        route=route, full=full, udid=udid, path=target,
+    )
+
+
+class _Stalled(Exception):
+    def __init__(self, minutes: float) -> None:
+        super().__init__(f"no data for {minutes:.0f} minutes")
+        self.minutes = minutes
+
+
+async def _transfer(lockdown: Any, root: Path, full: bool, stall_timeout: float, emit: Emit) -> None:
+    from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
+
+    activity = _Activity()
+    last_sent = {"percent": -1.0, "at": 0.0}
+
+    def on_progress(value: Any) -> None:
+        activity.touch()
+        try:
+            percent = max(0.0, min(100.0, float(value)))
+        except (TypeError, ValueError):
+            return
+        now = time.monotonic()
+        # The device reports progress per message; throttle so a fast link does not flood the pipe.
+        if int(percent) != int(last_sent["percent"]) or now - last_sent["at"] >= 2.0:
+            last_sent["percent"], last_sent["at"] = percent, now
+            emit({"event": "progress", "percent": round(percent, 1)})
+
+    async def do_backup() -> None:
+        async with Mobilebackup2Service(lockdown) as service:
+            await service.backup(full=full, backup_directory=root, progress_callback=on_progress)
+
+    task = asyncio.ensure_future(do_backup())
+    try:
+        while True:
+            done, _pending = await asyncio.wait({task}, timeout=30)
+            if done:
+                task.result()
+                return
+            if stall_timeout > 0 and activity.idle_seconds() > stall_timeout:
+                raise _Stalled(stall_timeout / 60)
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+
+# ---------------------------------------------------------------------------
+# The backup process entry point
+# ---------------------------------------------------------------------------
+
+
+def run_backup_process(request: BackupRequest, emit: Emit) -> BackupOutcome:
+    """Run `run_backup` to completion, turning SIGTERM / SIGINT into a clean cancellation."""
+
+    async def main() -> BackupOutcome:
+        loop = asyncio.get_running_loop()
+        task = asyncio.ensure_future(run_backup(request, emit))
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(NotImplementedError, ValueError):
+                loop.add_signal_handler(signum, task.cancel)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            return BackupOutcome(ok=False, title="Backup Cancelled", message="Cancelled", cancelled=True, udid=request.udid)
+
+    return asyncio.run(main())
+
+
+def json_emitter(stream: Any = None) -> Emit:
+    out = stream or sys.stdout
+
+    def emit(event: dict[str, Any]) -> None:
+        try:
+            out.write(json.dumps(event) + "\n")
+            out.flush()
+        except (BrokenPipeError, ValueError):
+            pass  # the reader went away; the backup itself carries on
+
+    return emit
+
+
+# ---------------------------------------------------------------------------
+# Starting a backup from another process
+# ---------------------------------------------------------------------------
+
+
+def backup_command(request: BackupRequest) -> list[str]:
+    command = [
+        sys.executable, "-m", "phosphor_linux", "backup", request.udid,
+        "--mode", request.mode, "--route", request.route,
+        "--backup-dir", str(request.root),
+        "--stall-timeout", str(int(request.stall_timeout // 60)),
+        "--json",
+    ]
+    if request.discard_incomplete:
+        command.append("--discard-incomplete")
+    return command
+
+
+def child_environment() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def parse_event(line: str | bytes) -> Optional[dict[str, Any]]:
+    if isinstance(line, bytes):
+        line = line.decode("utf-8", "replace")
+    line = line.strip()
+    if not line.startswith("{"):
+        return None
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) and "event" in event else None
+
+
+async def spawn_backup(request: BackupRequest, on_event: Optional[Emit] = None) -> BackupOutcome:
+    """Start a backup process, relay its events, and return its outcome.
+
+    Cancelling the awaiting task stops the backup: the whole process group gets SIGTERM, then
+    SIGKILL if it has not gone within ten seconds.
+    """
+    process = await asyncio.create_subprocess_exec(
+        *backup_command(request),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=child_environment(),
+        start_new_session=True,
+    )
+    outcome: Optional[BackupOutcome] = None
+    stderr_tail: list[str] = []
+
+    async def read_stderr() -> None:
+        assert process.stderr is not None
+        async for raw in process.stderr:
+            text = raw.decode("utf-8", "replace").rstrip()
+            if text:
+                stderr_tail.append(text)
+                del stderr_tail[:-DETAIL_LINE_LIMIT]
+
+    stderr_task = asyncio.ensure_future(read_stderr())
+    try:
+        assert process.stdout is not None
+        async for raw in process.stdout:
+            event = parse_event(raw)
+            if event is None:
+                continue
+            if event["event"] == "result":
+                outcome = BackupOutcome.from_dict(event)
+            elif on_event is not None:
+                on_event(event)
+        await process.wait()
+    except asyncio.CancelledError:
+        await terminate_process_group(process)
+        raise
+    finally:
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(stderr_task, timeout=2)
+
+    if outcome is None:
+        outcome = _failure(
+            "Backup Failed",
+            "The backup process ended unexpectedly.",
+            details="\n".join(stderr_tail) or f"exit code {process.returncode}",
+            udid=request.udid,
+        )
+    return outcome
+
+
+async def terminate_process_group(process: asyncio.subprocess.Process, grace: float = 10.0) -> None:
+    if process.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(process.wait(), timeout=grace)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            await process.wait()

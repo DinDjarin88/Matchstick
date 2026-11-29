@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "phosphor-linux"
+version = "0.1.0"
+description = "Wireless iPhone/iPad backups for Linux: back up over Wi-Fi, schedule, and manage. A Linux port of Phosphor."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Phosphor contributors" }]
+keywords = ["ios", "iphone", "ipad", "backup", "wifi", "linux", "pymobiledevice3"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+]
+dependencies = [
+    "pymobiledevice3>=11.0",
+]
+
+[project.optional-dependencies]
+# Only QtCore, QtGui and QtWidgets are used, so the smaller "Essentials" wheel is enough.
+# PySide6 6.12.0 is excluded on Python < 3.12: there it loses a reference to None or True on
+# every call that returns one (measured on Python 3.11), and the interpreter aborts with
+# "Fatal Python error: none_dealloc" after the window has been open for a while.
+# 6.8 through 6.11 are fine. Python 3.12+ is unaffected. Tested with 6.8.3 and 6.12.0.
+gui = [
+    "PySide6-Essentials>=6.8,<6.12; python_version < '3.12'",
+    "PySide6-Essentials>=6.8; python_version >= '3.12'",
+]
+dev = ["pytest>=8", "phosphor-linux[gui]"]
+
+[project.scripts]
+phosphor-linux = "phosphor_linux.cli:main"
+
+[project.gui-scripts]
+phosphor-linux-gui = "phosphor_linux.gui.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/phosphor_linux"]
+
+[tool.hatch.build.targets.wheel.shared-data]
+"packaging/phosphor-linux.desktop" = "share/applications/phosphor-linux.desktop"
+"packaging/phosphor-linux.svg" = "share/icons/hicolor/scalable/apps/phosphor-linux.svg"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
