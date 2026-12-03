@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from phosphor_linux import (
-    __version__, backup_job, backups, device, doctor, known_devices, notify, schedule, settings, systemd,
+    __version__, backup_job, backups, device, doctor, known_devices, notify, schedule, settings, systemd, web,
 )
 from phosphor_linux.backup_job import BackupRequest
 
@@ -644,6 +644,57 @@ async def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if any(c.status == doctor.FAIL for c in checks) else 0
 
 
+def _web_arguments(args: argparse.Namespace) -> list[str]:
+    arguments: list[str] = []
+    if args.tailscale:
+        arguments.append("--tailscale")
+    elif args.host:
+        arguments += ["--host", args.host]
+    if args.port != web.DEFAULT_PORT:
+        arguments += ["--port", str(args.port)]
+    return arguments
+
+
+def _print_web_status(status: systemd.TimerStatus) -> None:
+    if not status.available:
+        print(f"Web page service: unavailable. {status.detail}")
+        return
+    state = "running" if status.running else ("installed but stopped" if status.installed else "not installed")
+    print(f"Web page service: {state}" + (f" ({status.detail})" if status.detail else ""))
+    if status.installed:
+        print(f"  Log: journalctl --user -u {systemd.WEB_SERVICE_NAME} -f")
+    if status.running and status.linger is False:
+        print(f"  It stops when you log out. To keep it running: {systemd.linger_command()}")
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    action = args.action
+    if action == "serve":
+        host = web.resolve_host(args.host, args.tailscale)
+
+        def announce(url: str) -> None:
+            print(f"Phosphor web page: {url}", flush=True)
+            if host in ("0.0.0.0", "::"):
+                print("Warning: listening on every address. Anyone who can reach this computer can start a backup.", flush=True)
+            print("No login: keep this address private (a tailnet is fine). Press Ctrl-C to stop.", flush=True)
+
+        web.serve(host, args.port, announce=announce)
+        return 0
+    if action == "install":
+        # Resolve now too, so a typo or a stopped Tailscale is reported here and not only in the journal.
+        host = web.resolve_host(args.host, args.tailscale)
+        status = systemd.install_web(_web_arguments(args))
+        _print_web_status(status)
+        if status.running:
+            print(f"Open: http://{host}:{args.port}/")
+        return 0 if status.running or not status.available else 1
+    if action == "uninstall":
+        _print_web_status(systemd.uninstall_web())
+        return 0
+    _print_web_status(systemd.web_status())
+    return 0
+
+
 def cmd_gui(args: argparse.Namespace) -> int:
     import importlib.util
 
@@ -802,6 +853,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_doctor, is_async=True)
 
+    p = sub.add_parser("web", help="A web page for servers: start and follow backups from a phone")
+    wsub = p.add_subparsers(dest="action", required=True)
+    for name, text in (
+        ("serve", "Run the web page in this terminal"),
+        ("install", "Run the web page in the background, now and after reboots (systemd user service)"),
+    ):
+        w = wsub.add_parser(name, help=text)
+        w.add_argument("--host", help=f"Address to listen on (default {web.DEFAULT_HOST}, this computer only)")
+        w.add_argument("--port", type=int, default=web.DEFAULT_PORT, help=f"Port (default {web.DEFAULT_PORT})")
+        w.add_argument("--tailscale", action="store_true", help="Listen on this computer's Tailscale address only")
+    wsub.add_parser("uninstall", help="Stop and remove the background web page service")
+    wsub.add_parser("status", help="Is the background web page service running?")
+    p.set_defaults(func=cmd_web, is_async=False)
+
     p = sub.add_parser("gui", help="Open the window")
     p.add_argument("--demo", action="store_true", help="Look around with invented devices; touches nothing real")
     p.set_defaults(func=cmd_gui, is_async=False)
@@ -818,7 +883,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.is_async:
             return int(asyncio.run(args.func(args)) or 0)
         return int(args.func(args) or 0)
-    except (CliError, backups.BackupError) as exc:
+    except (CliError, backups.BackupError, web.WebError) as exc:
         print(f"phosphor-linux: {exc}", file=sys.stderr)
         return 1
     except device.DeviceError as exc:

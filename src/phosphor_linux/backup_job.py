@@ -435,11 +435,21 @@ def parse_event(line: str | bytes) -> Optional[dict[str, Any]]:
     return event if isinstance(event, dict) and "event" in event else None
 
 
-async def spawn_backup(request: BackupRequest, on_event: Optional[Emit] = None) -> BackupOutcome:
+async def spawn_backup(
+    request: BackupRequest,
+    on_event: Optional[Emit] = None,
+    *,
+    on_stderr: Optional[Callable[[str], None]] = None,
+    on_process: Optional[Callable[[asyncio.subprocess.Process], None]] = None,
+) -> BackupOutcome:
     """Start a backup process, relay its events, and return its outcome.
 
     Cancelling the awaiting task stops the backup: the whole process group gets SIGTERM, then
     SIGKILL if it has not gone within ten seconds.
+
+    ``on_stderr`` gets each line the process writes to stderr as it arrives. The library logs
+    there, including "Please enter the device passcode", which is worth showing to a person.
+    ``on_process`` gets the process once started, for whoever wants its pid.
     """
     process = await asyncio.create_subprocess_exec(
         *backup_command(request),
@@ -448,6 +458,8 @@ async def spawn_backup(request: BackupRequest, on_event: Optional[Emit] = None) 
         env=child_environment(),
         start_new_session=True,
     )
+    if on_process is not None:
+        on_process(process)
     outcome: Optional[BackupOutcome] = None
     stderr_tail: list[str] = []
 
@@ -458,6 +470,9 @@ async def spawn_backup(request: BackupRequest, on_event: Optional[Emit] = None) 
             if text:
                 stderr_tail.append(text)
                 del stderr_tail[:-DETAIL_LINE_LIMIT]
+                if on_stderr is not None:
+                    with contextlib.suppress(Exception):
+                        on_stderr(text)
 
     stderr_task = asyncio.ensure_future(read_stderr())
     try:

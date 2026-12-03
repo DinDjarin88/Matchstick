@@ -156,6 +156,35 @@ phosphor-linux doctor
 - **No systemd?** Run the scheduler pass from cron instead:
   `*/5 * * * * phosphor-linux schedule tick`.
 
+### A web page instead of the command line
+
+For a server you reach from a phone, Phosphor can serve a small page: which devices it sees, the
+last backup of each, a button to back up now, live progress (including bytes written while the
+device's own percentage still says zero, and a notice when the device is waiting for its
+passcode), a stop button, and recent runs.
+
+```bash
+phosphor-linux web serve --tailscale          # try it in this terminal; prints the address
+phosphor-linux web install --tailscale        # keep it running in the background, also after a reboot
+phosphor-linux web status | uninstall
+```
+
+`--tailscale` binds the page to this computer's [Tailscale](https://tailscale.com) address, so
+only devices on your tailnet can open it. Without it the page listens on `127.0.0.1` only; use
+`--host` to pick another address and `--port` to change the port (default 8787). There is no
+login: anyone who can reach the page can start or stop a backup and see device names, so never
+put it on a public address. For HTTPS and a hostname on a tailnet, `tailscale serve 8787` in front
+of it works too (run with `--host 127.0.0.1` then). `web install` writes a systemd user service,
+`phosphor-web.service`; as with the timer, `loginctl enable-linger $USER` keeps it alive while you
+are logged out, and `journalctl --user -u phosphor-web.service` shows its log. A backup started
+from the page runs exactly like one started from the command line, and the page's device scans
+pause while a backup runs so they never disturb its connection.
+
+The page uses Tailscale for one thing only: the address to listen on. Backups still need the
+device's Wi-Fi sync service, which iOS offers only while the device is on a Wi-Fi network; over
+Tailscale that means the device can be on any Wi-Fi, not just the server's, but not on mobile
+data. If the device changes network mid-backup, the run fails and is simply tried again.
+
 ## Things to know about backing up an iPhone without a cable
 
 - **iOS asks for the passcode before each backup to a computer.** Apple added this in iOS 16.1 and
@@ -221,6 +250,8 @@ phosphor-linux schedule list | enable | disable | remove | run | log | timer [in
 phosphor-linux settings [--backup-dir DIR] [--notifications on|off] [--stall-timeout MINUTES]
                         [--notify-command COMMAND] [--test-notification]
 phosphor-linux doctor
+phosphor-linux web serve|install [--tailscale] [--host H] [--port P]   a page for phones (see "Running on a server")
+phosphor-linux web status | uninstall
 ```
 
 `DEVICE` can be a UDID, the end of one, or the device's name, and can be left out when only one
@@ -256,6 +287,7 @@ Ported from macOS Phosphor, adapted for Linux:
 - Backup library: list, sizes, delete, clear incomplete backups, `.phosphor` export and import
 - Backup encryption on, off, change password
 - A readiness check (`doctor`)
+- New here: a web page for servers (`web`), to start and follow backups from a phone over a tailnet
 
 Not ported (these are the rest of the macOS app): browsing inside backups, exporting messages,
 contacts, photos, notes, WhatsApp, Health, Safari and calendar data, app management, the device

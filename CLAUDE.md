@@ -3,7 +3,18 @@
 A Linux port of the wireless-backup slice of https://github.com/momenbasel/Phosphor (macOS, Swift).
 Python 3.10+, pymobiledevice3 >= 11 as a library, PySide6 for the window. Read README.md first.
 
-## Where this left off (handoff from the cloud session that built it)
+## Where this left off
+
+Update, 2026-12-03, first session with hardware. See the memory notes for the user's machines.
+Done on the user's server: trust imported from a Windows laptop's pair record (route B), the
+device reached over Tailscale with `phosphor-linux address` (its Wi-Fi was on another subnet, so
+Bonjour never saw it), backups pointed at a ZFS dataset, and `web.py` written and installed as
+`phosphor-web.service` bound to the Tailscale address. Learned on hardware: the device's
+percentage stays at 0 for many minutes on a slow link while files stream (hence bytes-written in
+the page), a device on mobile data does not offer the sync port at all, and a network change
+mid-backup ends the run with ConnectionTerminatedError. The first full backup had not completed.
+
+### Original handoff from the cloud session that built it
 
 - Built in a Claude Code cloud session with no device attached. Nothing here has run against a
   real iPhone yet; the next step is the hardware checklist below, on the user's Linux server.
@@ -37,11 +48,12 @@ phosphor-linux doctor                     # readiness of this machine
 | `backup_job.py` | One backup run (`run_backup`), the JSON-lines protocol between the backup process and whoever started it, `spawn_backup`. Stall watchdog, per-device lock, cleanup of a failed first backup. |
 | `backups.py` | Backup folders on disk: completeness, discovery, delete/trash, `.phosphor` archives, unmounted-drive and cloud-folder checks. Pure filesystem code. |
 | `schedule.py` | Schedules, next-run arithmetic (ported from `BackupScheduler.swift`), `tick()`. |
-| `systemd.py` | User timer units; `sync()` keeps the timer on exactly while a schedule is enabled. |
+| `systemd.py` | User timer units; `sync()` keeps the timer on exactly while a schedule is enabled. Also `phosphor-web.service` (`install_web`, `web_status`, `uninstall_web`). |
 | `queueing.py` | `BackupJobQueue` and `GraceCache`, ported from upstream. |
 | `known_devices.py` | Remembered names, last Wi-Fi address, a hand-set address, and the wireless pairing record per device. |
 | `doctor.py`, `notify.py`, `settings.py`, `paths.py`, `store.py` | Readiness checks, notify-send, settings, XDG paths, locked JSON files. |
-| `cli.py` | argparse front end. `backup --json` is the process the window and the scheduler spawn. |
+| `web.py` | The page for servers: stdlib `http.server` plus an asyncio thread. `WebApp` holds state (last discovery, the current `Run`, history); `spawn_backup` runs the backup with `on_stderr` (passcode prompt) and `on_process` (bytes written via `/proc/<pid>/io`). `--tailscale` binds to `tailscale ip -4`. Same-origin checks on every POST. `PAGE` is the whole HTML/CSS/JS. |
+| `cli.py` | argparse front end. `backup --json` is the process the window and the scheduler spawn. `web serve|install|status|uninstall`. |
 | `gui/` | `main_window.py` (glue), `controller.py` (DeviceMonitor, BackupController over QProcess), one file per page, `backend.py` (real and demo backends), `bridge.py` (asyncio thread to Qt). |
 
 Upstream sources this was ported from, for reference when adding features:
@@ -114,6 +126,7 @@ fixes it, relax the pin after checking with that function.
   start; upstream's `BackupManifest.swift` and `BackupCrypto.swift` are the reference.
 - Tray icon / autostart so progress of timer-driven runs is visible while they happen.
 - Packaging: AppImage or Flatpak (USB and mDNS access need portal/permission work; mind NOTICE.md).
-- A web page for servers (status, start a backup, see the log) instead of only the command line.
+- The web page (`web.py`) is read-mostly: schedules and settings are shown, not edited there.
+  Its JavaScript has only been exercised by hand in a phone browser, never by an automated test.
 - Reaching a wirelessly paired device at a fixed address (no Bonjour): `UserspaceRsdTunnel` takes a
   `provider_factory` for exactly that.

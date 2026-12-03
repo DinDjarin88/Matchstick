@@ -20,6 +20,7 @@ from phosphor_linux.schedule import TICK_MINUTES
 
 SERVICE_NAME = "phosphor-backup.service"
 TIMER_NAME = "phosphor-backup.timer"
+WEB_SERVICE_NAME = "phosphor-web.service"
 
 
 @dataclass
@@ -181,3 +182,80 @@ def sync(any_schedule_enabled: bool) -> TimerStatus:
 
 def linger_command() -> str:
     return f"loginctl enable-linger {getpass.getuser()}"
+
+
+# ---------------------------------------------------------------------------
+# The web page as a background service
+# ---------------------------------------------------------------------------
+
+
+def web_command(arguments: list[str]) -> list[str]:
+    """The ``web serve`` command line the service runs; ``arguments`` are its options."""
+    return [sys.executable, "-m", "phosphor_linux", "web", "serve", *arguments]
+
+
+def web_service_unit(arguments: list[str]) -> str:
+    command = " ".join(_quote(part) for part in web_command(arguments))
+    return f"""[Unit]
+Description=Phosphor: web page for starting and following iPhone/iPad backups
+Documentation=https://github.com/momenbasel/Phosphor
+# Keep retrying: with --tailscale the address is only there once Tailscale is up.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={command}
+Restart=on-failure
+RestartSec=10
+# A backup started from the page runs in a child process; let it stop cleanly.
+TimeoutStopSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def web_unit_path() -> Path:
+    return paths.systemd_user_dir() / WEB_SERVICE_NAME
+
+
+def web_status() -> TimerStatus:
+    """The web service's state, in the same shape as the timer's."""
+    installed = web_unit_path().exists()
+    if not available():
+        return TimerStatus(
+            available=False, installed=installed,
+            detail="No systemd user session was found. Run 'phosphor-linux web serve' in a terminal "
+            "(for example inside tmux or screen) instead.",
+        )
+    try:
+        enabled = _systemctl("is-enabled", WEB_SERVICE_NAME).stdout.strip() == "enabled"
+        active = _systemctl("is-active", WEB_SERVICE_NAME).stdout.strip() == "active"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return TimerStatus(available=True, installed=installed, detail=str(exc))
+    return TimerStatus(available=True, installed=installed, enabled=enabled, active=active, linger=_linger())
+
+
+def install_web(arguments: list[str]) -> TimerStatus:
+    """Write the unit and start the service. Safe to call again: it rewrites and restarts."""
+    path = web_unit_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(web_service_unit(arguments), encoding="utf-8")
+    if not available():
+        return web_status()
+    for args in (("daemon-reload",), ("enable", WEB_SERVICE_NAME), ("restart", WEB_SERVICE_NAME)):
+        result = _systemctl(*args)
+        if result.returncode != 0:
+            current = web_status()
+            current.detail = (result.stderr or result.stdout).strip()
+            return current
+    return web_status()
+
+
+def uninstall_web() -> TimerStatus:
+    if available():
+        _systemctl("disable", "--now", WEB_SERVICE_NAME)
+    web_unit_path().unlink(missing_ok=True)
+    if available():
+        _systemctl("daemon-reload")
+    return web_status()
