@@ -13,7 +13,6 @@ import contextlib
 import errno
 import json
 import os
-import shutil
 import signal
 import sys
 import time
@@ -54,6 +53,9 @@ class BackupRequest:
     route: str = device.ROUTE_AUTO
     discard_incomplete: bool = False
     stall_timeout: float = 45 * 60  # seconds without any data from the device; 0 disables
+    # After the connection drops mid-backup: how long to wait for the device to come back and
+    # carry on, in seconds. 0 ends the run at the first drop (the part saved is still kept).
+    resume_wait: float = 6 * 60 * 60
 
 
 @dataclass
@@ -69,6 +71,7 @@ class BackupOutcome:
     full: bool = False
     udid: str = ""
     path: str = ""
+    resumable: bool = False  # the link dropped or went quiet; the same backup can be continued
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -154,33 +157,59 @@ async def run_backup(request: BackupRequest, emit: Emit) -> BackupOutcome:
                 retry_later=True,  # nothing is wrong; a schedule simply tries again at its next check
                 udid=udid,
             )
-        state = {"created_here": False, "transferred": False}
         try:
-            outcome = await _run_locked(request, root, emit, status, state)
+            began = time.monotonic()
+            outcome = await _run_locked(request, root, emit, status)
+            quick_failures = 0
+            while outcome.resumable and request.resume_wait > 0:
+                # An unfinished backup stays on disk and the device continues into it, so a
+                # dropped connection costs only the wait, not the data already saved.
+                quick_failures = quick_failures + 1 if time.monotonic() - began < QUICK_FAILURE_SECONDS else 0
+                if quick_failures >= QUICK_FAILURE_LIMIT:
+                    break
+                emit({"event": "waiting", "reason": outcome.message})
+                status(
+                    "The connection was lost. What was saved so far is kept. Waiting for the device to "
+                    "come back (same Wi-Fi, charging, unlocked)…"
+                )
+                if not await _wait_for_device(request, request.resume_wait):
+                    hours = request.resume_wait / 3600
+                    outcome.message += (
+                        f"\nThe device did not come back within {hours:g} hours. "
+                        "What was saved is kept; the next backup continues from there."
+                    )
+                    break
+                status("The device is back. Continuing the backup…")
+                began = time.monotonic()
+                outcome = await _run_locked(request, root, emit, status)
         except asyncio.CancelledError:
             outcome = BackupOutcome(ok=False, title="Backup Cancelled", message="Cancelled", cancelled=True, udid=udid)
-        if not outcome.ok and state["created_here"] and not state["transferred"]:
-            if _remove_own_leftovers(udid, root):
-                status("Removed the unfinished backup folder.")
         return outcome
 
 
-def _remove_own_leftovers(udid: str, root: Path) -> bool:
-    """Delete the folder a failed *first* backup left behind.
+QUICK_FAILURE_SECONDS = 120.0
+QUICK_FAILURE_LIMIT = 5  # this many drops in a row straight after connecting: stop and say so
+RESUME_POLL_SECONDS = 20.0
 
-    Only called when this run created the folder, so nothing that existed before is touched.
-    Left in place, the half-written folder would make every later run stop with "Incomplete
-    Backup Found" until someone cleared it by hand, which defeats an unattended schedule.
-    """
-    health, path = backups.metadata_health(udid, root)
-    if health is not Health.INCOMPLETE or path.is_symlink() or not path.is_dir():
-        return False
-    shutil.rmtree(path, ignore_errors=True)
-    return not path.exists()
+
+async def _wait_for_device(request: BackupRequest, limit: float) -> bool:
+    """Poll until the device answers again. False when ``limit`` seconds pass first."""
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            async with device.open_lockdown(request.udid, request.route):
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # not there yet, whatever the reason
+            pass
+        if time.monotonic() + RESUME_POLL_SECONDS > deadline:
+            return False
+        await asyncio.sleep(RESUME_POLL_SECONDS)
 
 
 async def _run_locked(
-    request: BackupRequest, root: Path, emit: Emit, status: Callable[[str], None], state: dict[str, bool]
+    request: BackupRequest, root: Path, emit: Emit, status: Callable[[str], None]
 ) -> BackupOutcome:
     udid = request.udid
     target = str(backups.backup_path(udid, root))
@@ -199,6 +228,7 @@ async def _run_locked(
         )
 
     health, health_path = backups.metadata_health(udid, root)
+    resuming = False
     if health is Health.INCOMPLETE:
         if request.discard_incomplete:
             status("Removing the incomplete backup…")
@@ -207,18 +237,21 @@ async def _run_locked(
             except backups.BackupError as exc:
                 return _failure("Incomplete Backup Found", str(exc), details=str(health_path), udid=udid, path=target)
             health = Health.MISSING
+        elif health_path.is_dir() and not health_path.is_symlink():
+            # A backup that lost its connection. The device skips what is already here.
+            resuming = True
+            status("Found an unfinished backup. Continuing it…")
         else:
             return _failure(
                 "Incomplete Backup Found",
-                "A previous backup for this device did not finish, so iOS may reject another backup in "
-                "this folder. Remove the incomplete folder, then run a full backup again.",
+                f"{health_path} is in the way: it is not a backup folder. Move or remove it, then try again.",
                 details=str(health_path),
                 recovery=RECOVER_DELETE_INCOMPLETE,
                 udid=udid,
                 path=str(health_path),
             )
 
-    if request.mode == MODE_INCREMENTAL and health is Health.MISSING:
+    if request.mode == MODE_INCREMENTAL and health is not Health.COMPLETE:
         return _failure(
             "Full Backup Required",
             "No complete backup exists for this device yet. Run a full backup first; "
@@ -229,7 +262,7 @@ async def _run_locked(
             path=target,
         )
     full = request.mode == MODE_FULL or health is not Health.COMPLETE
-    state["created_here"] = health is Health.MISSING
+    folder = backups.backup_path(udid, root)
 
     route_used = ""
     try:
@@ -245,9 +278,12 @@ async def _run_locked(
             over = "Wi-Fi" if route_used == "Network" else "USB"
             kind = "full" if full else "incremental"
             emit({"event": "connected", "route": route_used, "full": full})
-            status(f"Backing up over {over} ({kind})…")
-            await _transfer(lockdown, root, full, request.stall_timeout, emit)
-            state["transferred"] = True
+            status(f"Backing up over {over} ({kind}{', continuing' if resuming else ''})…")
+            if full:
+                backups.mark_unfinished(folder)
+            # When continuing, leave the metadata the device wrote alone (full=False keeps it);
+            # the library still treats the run as full if that metadata is not usable.
+            await _transfer(lockdown, root, full and not resuming, request.stall_timeout, emit)
     except asyncio.CancelledError:
         raise
     except _Stalled as exc:
@@ -261,6 +297,7 @@ async def _run_locked(
             full=full,
             udid=udid,
             path=target,
+            resumable=True,
         )
     except device.DeviceError as exc:
         return _failure(
@@ -287,6 +324,8 @@ async def _run_locked(
     except Exception as exc:
         return _exception_failure(exc, route_used, full, udid, target)
 
+    if backups.looks_like_backup_folder(folder):
+        backups.clear_unfinished(folder)
     health, health_path = backups.metadata_health(udid, root)
     if health is Health.COMPLETE:
         emit({"event": "progress", "percent": 100.0})
@@ -316,6 +355,8 @@ def _exception_failure(exc: BaseException, route: str, full: bool, udid: str, ta
         # Losing the link mid-transfer is a real failure of this run, not "device absent".
         retry_later=False if route else retry_later,
         route=route, full=full, udid=udid, path=target,
+        # describe_exception says "retry later" for exactly the lost-link and went-quiet cases.
+        resumable=bool(route) and retry_later and recovery == RECOVER_RETRY,
     )
 
 
@@ -409,6 +450,7 @@ def backup_command(request: BackupRequest) -> list[str]:
         "--mode", request.mode, "--route", request.route,
         "--backup-dir", str(request.root),
         "--stall-timeout", str(int(request.stall_timeout // 60)),
+        "--resume-wait", str(int(request.resume_wait // 60)),
         "--json",
     ]
     if request.discard_incomplete:

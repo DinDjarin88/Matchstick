@@ -237,7 +237,7 @@ phosphor-linux trust import FILE [--udid U] [--address HOST]
 phosphor-linux trust list | forget DEVICE
 phosphor-linux address DEVICE [HOST] [--clear]     where to find a device when Bonjour cannot
 phosphor-linux wifi on|off [DEVICE]                cable-free backups on or off
-phosphor-linux backup [DEVICE] [--wifi|--usb] [--full] [--discard-incomplete]
+phosphor-linux backup [DEVICE] [--wifi|--usb] [--full] [--discard-incomplete] [--resume-wait MINUTES]
 phosphor-linux encryption status|on|off|change [DEVICE]
 phosphor-linux backups list [--sizes] [--json]
 phosphor-linux backups delete BACKUP [--permanent] [--yes]
@@ -323,9 +323,12 @@ Changed on purpose:
   so Phosphor refuses to start on it. Installing with the `[gui]` extra picks a working version by
   itself; if you installed PySide6 separately, run
   `pipx runpip phosphor-linux install 'PySide6-Essentials>=6.8,<6.12'`.
-- **"Incomplete Backup Found".** A backup was interrupted in a way the app could not clean up (a
-  crash or power cut). Use *Remove Incomplete Backup* on the Backups page, or
-  `phosphor-linux backup --discard-incomplete --full`.
+- **The connection dropped part-way through a backup.** What was saved is kept. The run waits up
+  to six hours (`--resume-wait MINUTES`) for the device to come back and then continues; the device
+  asks for its passcode again. If the wait runs out, the next backup continues from the same
+  point. An unfinished backup is not listed as a backup until it completes. To throw it away and
+  start from nothing: *Start over* on the web page, *Remove Incomplete Backup* on the Backups
+  page, or `phosphor-linux backup --discard-incomplete --full`.
 - **Scheduled backups never start.** `phosphor-linux schedule list` shows the timer state and each
   schedule's last result; `phosphor-linux schedule log` and
   `journalctl --user -u phosphor-backup.service` show what happened.

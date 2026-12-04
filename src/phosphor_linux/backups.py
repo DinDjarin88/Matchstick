@@ -227,6 +227,33 @@ def looks_like_backup_folder(path: Path) -> bool:
     )
 
 
+def unfinished_marker(path: Path) -> Path:
+    """The file that says the backup folder ``path`` is still being filled.
+
+    It sits beside the folder, not inside it, so the device never sees it when it lists the
+    folder. A first backup that loses its connection is kept and continued by the next run; the
+    marker stops the half-filled folder being taken for a finished backup in the meantime.
+    """
+    path = Path(path)
+    return path.parent / f".{path.name}.unfinished"
+
+
+def is_marked_unfinished(path: Path) -> bool:
+    return unfinished_marker(path).is_file()
+
+
+def mark_unfinished(path: Path) -> None:
+    unfinished_marker(path).write_text("This backup has not finished yet. Phosphor continues it on the next run.\n")
+
+
+def clear_unfinished(path: Path) -> None:
+    unfinished_marker(path).unlink(missing_ok=True)
+
+
+def is_complete_backup_folder(path: Path) -> bool:
+    return looks_like_backup_folder(path) and not is_marked_unfinished(path)
+
+
 def has_known_markers(path: Path) -> bool:
     return any((Path(path) / marker).exists() for marker in KNOWN_MARKERS)
 
@@ -244,7 +271,7 @@ def metadata_health(udid: str, root: Path) -> tuple[Health, Path]:
         return Health.MISSING, path
     if not path.is_dir():
         return Health.INCOMPLETE, path
-    return (Health.COMPLETE if looks_like_backup_folder(path) else Health.INCOMPLETE), path
+    return (Health.COMPLETE if is_complete_backup_folder(path) else Health.INCOMPLETE), path
 
 
 def has_existing_backup(udid: str, root: Path) -> bool:
@@ -278,7 +305,7 @@ def discover(root: Path) -> list[BackupInfo]:
     found: list[BackupInfo] = []
     for name in names:
         candidate = root / name
-        if not candidate.is_dir() or not looks_like_backup_folder(candidate):
+        if not candidate.is_dir() or not is_complete_backup_folder(candidate):
             continue
         info = BackupInfo.from_directory(candidate)
         if info is not None:
@@ -300,7 +327,7 @@ def find_incomplete(root: Path) -> list[Path]:
     return [
         root / name
         for name in names
-        if (root / name).is_dir() and not looks_like_backup_folder(root / name) and has_known_markers(root / name)
+        if (root / name).is_dir() and not is_complete_backup_folder(root / name) and has_known_markers(root / name)
     ]
 
 
@@ -507,6 +534,7 @@ def delete_incomplete(
         shutil.rmtree(path)
     else:
         trash(path)
+    clear_unfinished(path)
     return path
 
 

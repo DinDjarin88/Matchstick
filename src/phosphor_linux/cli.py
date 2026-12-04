@@ -377,6 +377,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
         udid=udid, root=_backup_root(args), mode=args.mode, route=args.route,
         discard_incomplete=args.discard_incomplete, stall_timeout=stall_minutes * 60,
     )
+    if args.resume_wait is not None:
+        request.resume_wait = max(0, args.resume_wait) * 60
     if args.json:
         emit = backup_job.json_emitter()
         outcome = backup_job.run_backup_process(request, emit)
@@ -394,6 +396,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
         print(f"Details:\n{outcome.details}", file=sys.stderr)
     if outcome.recovery == backup_job.RECOVER_DELETE_INCOMPLETE:
         print("To clear it and start again: add --discard-incomplete --mode full", file=sys.stderr)
+    elif outcome.resumable:
+        print("What was saved so far is kept. Run the same command again to continue.", file=sys.stderr)
     elif outcome.recovery == backup_job.RECOVER_RUN_FULL:
         print("To make the first full backup: add --mode full", file=sys.stderr)
     return outcome.exit_code
@@ -779,9 +783,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full", dest="mode", action="store_const", const=backup_job.MODE_FULL, help="Same as --mode full")
     p.add_argument("--backup-dir", help="Use this backup folder instead of the one in Settings")
     p.add_argument("--discard-incomplete", action="store_true",
-                   help="Move a half-finished backup of this device to the trash first")
+                   help="Move an unfinished backup of this device to the trash first, instead of continuing it")
     p.add_argument("--stall-timeout", type=int, metavar="MINUTES",
                    help="Stop when the device sends nothing for this long (0: never)")
+    p.add_argument("--resume-wait", type=int, metavar="MINUTES",
+                   help="When the connection drops mid-backup, wait this long for the device to come back "
+                        "and continue (default 360; 0: stop at the first drop)")
     p.add_argument("--json", action="store_true", help="Machine-readable progress, one JSON object per line")
     p.set_defaults(func=cmd_backup, is_async=False)
 

@@ -104,21 +104,37 @@ def test_incremental_without_a_backup_asks_for_a_full_one(root, fake_device):
     assert fake_device["opened"] == []  # the device is never contacted
 
 
-def test_incomplete_backup_blocks_until_it_is_discarded(root, fake_device, monkeypatch):
+def test_an_unfinished_backup_is_continued_not_refused(root, fake_device, monkeypatch):
     monkeypatch.setattr(backups.shutil, "which", lambda _name: None)
     folder = root / UDID
     folder.mkdir()
     (folder / "Manifest.plist").write_bytes(b"")
     (folder / "leftover").write_bytes(b"x" * 100)
 
-    outcome, _ = run(BackupRequest(UDID, root))
-    assert outcome.title == "Incomplete Backup Found"
-    assert outcome.recovery == backup_job.RECOVER_DELETE_INCOMPLETE and outcome.path == str(folder)
-    assert (folder / "leftover").exists() and fake_device["opened"] == []
+    outcome, events = run(BackupRequest(UDID, root))
+    assert outcome.ok and outcome.full
+    assert (folder / "leftover").exists()  # what was already saved stays for the device to skip
+    assert {"event": "status", "text": "Found an unfinished backup. Continuing it…"} in events
+    assert FakeService.calls[-1]["full"] is False  # the device's own metadata is left alone
+
+
+def test_discarding_an_unfinished_backup_starts_from_nothing(root, fake_device, monkeypatch):
+    monkeypatch.setattr(backups.shutil, "which", lambda _name: None)
+    folder = root / UDID
+    folder.mkdir()
+    (folder / "Manifest.plist").write_bytes(b"")
+    (folder / "leftover").write_bytes(b"x" * 100)
+    backups.mark_unfinished(folder)
 
     outcome, _ = run(BackupRequest(UDID, root, discard_incomplete=True))
-    assert outcome.ok and outcome.full
-    assert not (folder / "leftover").exists()  # the old folder went to the trash, a fresh one replaced it
+    assert outcome.ok and outcome.full and FakeService.calls[-1]["full"] is True
+    assert not (folder / "leftover").exists() and not backups.is_marked_unfinished(folder)
+
+
+def test_something_that_is_not_a_folder_blocks_the_backup(root, fake_device):
+    (root / UDID).write_bytes(b"not a folder")
+    outcome, _ = run(BackupRequest(UDID, root))
+    assert outcome.title == "Incomplete Backup Found" and fake_device["opened"] == []
 
 
 def test_unreachable_device_is_a_retry_later_not_a_failure(root, fake_device):
@@ -151,14 +167,75 @@ def test_success_without_metadata_is_not_reported_as_success(root, fake_device):
     assert (root / UDID / "partial-data").exists()  # kept: the transfer itself finished, so someone should look
 
 
-def test_failed_first_backup_cleans_up_after_itself(root, fake_device):
-    # Otherwise the half-written folder blocks every later scheduled run until cleared by hand.
+def test_failed_first_backup_is_kept_and_the_next_run_continues_it(root, fake_device):
     FakeService.behaviour = "lost"
-    outcome, events = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI))
-    assert not outcome.ok and not (root / UDID).exists()
-    assert events[-1] == {"event": "status", "text": "Removed the unfinished backup folder."}
+    outcome, _ = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI, resume_wait=0))
+    folder = root / UDID
+    assert not outcome.ok and outcome.resumable and (folder / "partial-data").exists()
+    assert len(FakeService.calls) == 1  # resume_wait=0: no waiting, one attempt
+    # Not listed as a backup while unfinished, even once the device has written its metadata.
+    write_placeholder_backup(root, UDID, "Sam's iPhone", "iPhone17,3", "26.1", False, full=True)
+    assert backups.is_marked_unfinished(folder) and backups.discover(root) == []
+    assert backups.find_incomplete(root) == [folder] and not backups.has_existing_backup(UDID, root)
+
     FakeService.behaviour = "ok"
-    assert run(BackupRequest(UDID, root, route=device.ROUTE_WIFI))[0].ok
+    outcome, _ = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI))
+    assert outcome.ok and outcome.full and (folder / "partial-data").exists()
+    assert not backups.is_marked_unfinished(folder) and backups.has_existing_backup(UDID, root)
+
+
+def test_a_dropped_connection_waits_for_the_device_and_carries_on(root, fake_device, monkeypatch):
+    monkeypatch.setattr(backup_job, "RESUME_POLL_SECONDS", 0.01)
+    FakeService.behaviour = "lost"
+    real_backup = FakeService.backup
+    away = {"polls": 0}
+
+    async def backup(self, full, backup_directory, progress_callback):
+        if len(FakeService.calls) == 1:  # the second attempt goes through
+            FakeService.behaviour = "ok"
+        await real_backup(self, full, backup_directory, progress_callback)
+
+    real_open = device.open_lockdown
+
+    def open_lockdown(udid, route=device.ROUTE_AUTO, **kw):
+        # After the drop the device is out of reach for a few polls.
+        if len(FakeService.calls) == 1 and away["polls"] < 3:
+            away["polls"] += 1
+            fake_device["routes"].pop(device.ROUTE_WIFI, None)
+        else:
+            fake_device["routes"][device.ROUTE_WIFI] = "Network"
+        return real_open(udid, route, **kw)
+
+    monkeypatch.setattr(FakeService, "backup", backup)
+    monkeypatch.setattr(device, "open_lockdown", open_lockdown)
+    outcome, events = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI))
+    assert outcome.ok and len(FakeService.calls) == 2 and away["polls"] == 3
+    assert [c["full"] for c in FakeService.calls] == [True, False]
+    kinds = [e["event"] for e in events]
+    assert "waiting" in kinds and {"event": "status", "text": "The device is back. Continuing the backup…"} in events
+
+
+def test_waiting_for_the_device_gives_up_after_the_limit(root, fake_device, monkeypatch):
+    monkeypatch.setattr(backup_job, "RESUME_POLL_SECONDS", 0.01)
+    FakeService.behaviour = "lost"
+    real_backup = FakeService.backup
+
+    async def backup(self, full, backup_directory, progress_callback):
+        try:
+            await real_backup(self, full, backup_directory, progress_callback)
+        finally:
+            fake_device["routes"].pop(device.ROUTE_WIFI, None)  # gone for good
+
+    monkeypatch.setattr(FakeService, "backup", backup)
+    outcome, _ = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI, resume_wait=0.05))
+    assert not outcome.ok and "did not come back" in outcome.message and len(FakeService.calls) == 1
+    assert (root / UDID / "partial-data").exists()
+
+
+def test_a_device_that_drops_straight_away_every_time_is_not_retried_forever(root, fake_device):
+    FakeService.behaviour = "lost"
+    outcome, _ = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI))
+    assert not outcome.ok and len(FakeService.calls) == backup_job.QUICK_FAILURE_LIMIT
 
 
 def test_failed_incremental_backup_never_deletes_the_existing_backup(root, fake_device, make_backup):
@@ -167,14 +244,6 @@ def test_failed_incremental_backup_never_deletes_the_existing_backup(root, fake_
     outcome, _ = run(BackupRequest(UDID, root))
     assert not outcome.ok
     assert backups.has_existing_backup(UDID, root) and (root / UDID / "00" / "00demo").exists()
-
-
-def test_a_folder_that_was_already_incomplete_is_never_auto_deleted(root, fake_device):
-    folder = root / UDID
-    folder.mkdir()
-    (folder / "Status.plist").write_bytes(b"x")
-    outcome, _ = run(BackupRequest(UDID, root))
-    assert outcome.title == "Incomplete Backup Found" and (folder / "Status.plist").exists()
 
 
 def test_silent_device_is_stopped_by_the_stall_watchdog(root, fake_device, monkeypatch):
@@ -215,7 +284,7 @@ def test_cancelling_reports_cancelled(root, fake_device):
 
     outcome = asyncio.run(main())
     assert outcome.cancelled and outcome.exit_code == backup_job.EXIT_CANCELLED
-    assert not (root / UDID).exists()  # a cancelled first backup leaves no half-written folder
+    assert (root / UDID / "partial-data").exists()  # kept, so the next run continues instead of starting over
     FakeService.behaviour = "ok"
     assert run(BackupRequest(UDID, root))[0].ok  # the device lock was released by the cancelled run
 

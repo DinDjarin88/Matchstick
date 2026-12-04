@@ -14,6 +14,15 @@ percentage stays at 0 for many minutes on a slow link while files stream (hence 
 the page), a device on mobile data does not offer the sync port at all, and a network change
 mid-backup ends the run with ConnectionTerminatedError. The first full backup had not completed.
 
+Update, 2026-12-04. Three more first backups died on dropped connections (one after 26 GB), and
+each was deleted by the old clean-up. Changed: an unfinished backup is now kept and continued.
+`backups.mark_unfinished` writes `<root>/.<udid>.unfinished` beside the folder (not inside, so
+the device never lists it); `metadata_health` reports INCOMPLETE while it exists; `run_backup`
+continues an INCOMPLETE folder (passing `full=False` to the library so the device's own
+Status/Manifest are left alone) and, on a lost link or a stall, waits up to
+`BackupRequest.resume_wait` for the device and runs again in the same process. NOT yet verified
+on hardware: that iOS really skips the files already on disk when it continues.
+
 ### Original handoff from the cloud session that built it
 
 - Built in a Claude Code cloud session with no device attached. Nothing here has run against a
@@ -45,7 +54,7 @@ phosphor-linux doctor                     # readiness of this machine
 | File | Role |
 | --- | --- |
 | `device.py` | The only place that imports pymobiledevice3 for device work: discovery (usbmux, Bonjour mobdev2, set addresses, RemotePairing), `open_lockdown(udid, route)`, pair, Wi-Fi switch, encryption password, trust import/export, `pair_wireless` and its tunnel route. Turns backend exceptions into plain messages. |
-| `backup_job.py` | One backup run (`run_backup`), the JSON-lines protocol between the backup process and whoever started it, `spawn_backup`. Stall watchdog, per-device lock, cleanup of a failed first backup. |
+| `backup_job.py` | One backup run (`run_backup`), the JSON-lines protocol between the backup process and whoever started it, `spawn_backup`. Stall watchdog, per-device lock, keeping and continuing an unfinished backup, waiting for the device after a dropped link. |
 | `backups.py` | Backup folders on disk: completeness, discovery, delete/trash, `.phosphor` archives, unmounted-drive and cloud-folder checks. Pure filesystem code. |
 | `schedule.py` | Schedules, next-run arithmetic (ported from `BackupScheduler.swift`), `tick()`. |
 | `systemd.py` | User timer units; `sync()` keeps the timer on exactly while a schedule is enabled. Also `phosphor-web.service` (`install_web`, `web_status`, `uninstall_web`). |
@@ -113,6 +122,7 @@ fixes it, relax the pin after checking with that function.
 - All pymobiledevice3 imports are lazy and live in `device.py` / `backup_job._transfer`, so the CLI
   starts fast and an upstream API change is fixed in one place.
 - A backup always runs in a child process; never call `run_backup` inside the GUI process.
+- Nothing deletes an unfinished backup by itself any more; only `--discard-incomplete` does.
 - Anything that deletes: check the path is exactly `<root>/<udid>`, is a real directory (not a
   symlink) and has backup markers. See `backups.delete_incomplete`.
 - "Device not reachable" and "drive not mounted" are `retry_later` outcomes: a schedule stays due.

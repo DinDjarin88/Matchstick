@@ -69,6 +69,7 @@ class Run:
     pid: Optional[int] = None
     written: int = 0
     passcode_wanted: bool = False
+    waiting: bool = False  # the link dropped; waiting for the device before continuing
     outcome: Optional[BackupOutcome] = None
     finished: Optional[float] = None
     samples: collections.deque = field(default_factory=lambda: collections.deque(maxlen=64))
@@ -126,6 +127,7 @@ class Run:
             "written": self.written,
             "rate": self.rate,
             "passcode_wanted": self.passcode_wanted,
+            "waiting": self.waiting,
             "log": list(self.log),
             "ok": self.outcome.ok if self.outcome else None,
             "title": self.outcome.title if self.outcome else "",
@@ -281,12 +283,16 @@ class WebApp:
                     run.note(run.status)
                     if "backing up" in run.status.lower():
                         run.passcode_wanted = False
+                elif kind == "waiting":
+                    run.passcode_wanted = False
+                    run.waiting = True
                 elif kind == "progress":
                     with contextlib.suppress(TypeError, ValueError):
                         run.percent = max(run.percent, float(event.get("percent", 0)))
                     if run.percent > 0:
                         run.passcode_wanted = False
                 elif kind == "connected":
+                    run.waiting = False
                     run.route_used = str(event.get("route", ""))
                     run.full = bool(event.get("full", False))
 
@@ -791,6 +797,7 @@ function renderRun(run) {
     el('div', {}, el('div', { class: 'name', text: 'Backing up ' + run.name }),
       el('div', { class: 'muted', text: run.status + (run.route_used ? ' · ' + (run.route_used === 'Network' ? 'Wi-Fi' : run.route_used) : '') + (run.full === true ? ' · full' : run.full === false ? ' · incremental' : '') })),
     el('button', { class: 'danger', onclick: () => { if (confirm('Stop this backup?')) post('/api/cancel'); } }, 'Stop')));
+  if (run.waiting) card.append(el('p', { text: 'The connection dropped. What was saved is kept. Waiting for the device: put it on Wi-Fi, on charge and unlocked, and the backup continues by itself (it will ask for the passcode again).' }));
   if (run.passcode_wanted) card.append(el('p', { text: 'Pick up the device: it is asking for its passcode. The backup starts once it is entered.' }));
   const bar = el('div', { class: 'bar' + (run.percent <= 0 ? ' pulse' : '') }, el('div', { style: 'width:' + Math.max(0, Math.min(100, run.percent)) + '%' }));
   card.append(bar);
@@ -820,7 +827,7 @@ function renderDevices(devices) {
     else badges.append(el('span', { class: 'badge warn', text: 'not trusted' }));
     if (d.wifi_enabled === false) badges.append(el('span', { class: 'badge warn', text: 'Wi-Fi backups off' }));
     if (d.will_encrypt) badges.append(el('span', { class: 'badge', text: 'encrypted' }));
-    if (d.incomplete) badges.append(el('span', { class: 'badge bad', text: 'incomplete backup' }));
+    if (d.incomplete) badges.append(el('span', { class: 'badge warn', text: 'unfinished backup' }));
     card.append(el('div', { class: 'row' },
       el('div', {}, el('div', { class: 'name', text: d.name }),
         el('div', { class: 'muted', text: [d.model, d.ios_version ? 'iOS ' + d.ios_version : '', d.address].filter(Boolean).join(' · ') })),
@@ -828,16 +835,17 @@ function renderDevices(devices) {
     const b = d.backup;
     card.append(el('div', { class: 'muted', style: 'margin-top:8px', text: b
       ? 'Last backup ' + when(b.date) + (b.size !== null ? ' · ' + bytes(b.size) : '') + (b.apps ? ' · ' + b.apps + ' apps' : '')
-      : 'No backup on this computer yet. The first one is a full backup and takes a while.' }));
+      : (d.incomplete ? 'A backup was started and did not finish. What was saved is kept; continuing picks up from there.'
+        : 'No backup on this computer yet. The first one is a full backup and takes a while.') }));
     if (d.schedule) card.append(el('div', { class: 'muted', text: (d.schedule.enabled ? 'Scheduled ' + d.schedule.describe + ' · next ' + when(d.schedule.next_run) : 'Schedule off') + (d.schedule.last_result ? ' · last: ' + d.schedule.last_result : '') }));
     if (d.note) card.append(el('div', { class: 'muted', text: d.note }));
     const route = d.visible && d.routes.includes('USB') ? 'auto' : 'wifi';
     const actions = el('div', { class: 'actions' });
     if (d.busy) actions.append(el('span', { class: 'muted', text: 'Backing up now…' }));
     else {
-      actions.append(el('button', { class: 'primary', disabled: !!busy, onclick: () => post('/api/backup', { udid: d.udid, mode: 'auto', route }) }, b ? 'Back up now' : 'Make first backup'));
+      actions.append(el('button', { class: 'primary', disabled: !!busy, onclick: () => post('/api/backup', { udid: d.udid, mode: 'auto', route }) }, b ? 'Back up now' : (d.incomplete ? 'Continue backup' : 'Make first backup')));
       if (b) actions.append(el('button', { disabled: !!busy, onclick: () => { if (confirm('Run a full backup instead of an incremental one?')) post('/api/backup', { udid: d.udid, mode: 'full', route }); } }, 'Full backup'));
-      if (d.incomplete) actions.append(el('button', { class: 'danger', disabled: !!busy, onclick: () => { if (confirm('Remove the unfinished backup folder and start a full backup?')) post('/api/backup', { udid: d.udid, mode: 'full', route, discard_incomplete: true }); } }, 'Clear and run full'));
+      if (d.incomplete) actions.append(el('button', { class: 'danger', disabled: !!busy, onclick: () => { if (confirm('Throw away what was saved so far and start the backup from the beginning?')) post('/api/backup', { udid: d.udid, mode: 'full', route, discard_incomplete: true }); } }, 'Start over'));
     }
     card.append(actions);
     box.append(card);
