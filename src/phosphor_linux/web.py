@@ -39,6 +39,8 @@ SCAN_INTERVAL = 60.0  # seconds between device scans while no backup runs
 LOG_LIMIT = 40  # lines kept per run
 HISTORY_LIMIT = 20
 RATE_WINDOW = 30.0  # seconds of write samples behind the transfer rate shown
+ETA_MIN_SECONDS = 120.0  # how long the percentage must have been moving before an estimate is shown
+ETA_MIN_PERCENT = 0.5
 MAX_BODY = 64 * 1024
 
 Runner = Callable[..., Awaitable[BackupOutcome]]
@@ -75,6 +77,10 @@ class Run:
     samples: collections.deque = field(default_factory=lambda: collections.deque(maxlen=64))
     _baseline: Optional[int] = None
     _future: Any = None
+    # For the estimate: the device's percentage when this connection first reported one, and its
+    # latest, each with the time it arrived. Reset whenever the backup reconnects.
+    _eta_first: Optional[tuple[float, float]] = None
+    _eta_last: Optional[tuple[float, float]] = None
 
     @property
     def active(self) -> bool:
@@ -109,9 +115,34 @@ class Run:
         (t0, b0), (t1, b1) = self.samples[0], self.samples[-1]
         return (b1 - b0) / (t1 - t0) if t1 > t0 else None
 
+    def note_percent(self, percent: float, now: Optional[float] = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self._eta_first is None or percent < self._eta_first[1]:
+            self._eta_first = (now, percent)
+        self._eta_last = (now, percent)
+
+    def reset_estimate(self) -> None:
+        self._eta_first = self._eta_last = None
+
+    def seconds_left(self, now: Optional[float] = None) -> Optional[float]:
+        """A rough time to finish, from how fast the device's percentage has moved on this
+        connection. None until there is enough to go on, and while the run is not moving."""
+        if not self.active or self.waiting or self.passcode_wanted:
+            return None
+        if self._eta_first is None or self._eta_last is None:
+            return None
+        (t0, p0), (t1, p1) = self._eta_first, self._eta_last
+        if t1 - t0 < ETA_MIN_SECONDS or p1 - p0 < ETA_MIN_PERCENT:
+            return None
+        now = time.monotonic() if now is None else now
+        return max(0.0, (100.0 - p1) * (t1 - t0) / (p1 - p0) - (now - t1))
+
     def to_dict(self) -> dict[str, Any]:
         end = self.finished or time.time()
+        left = self.seconds_left()
         return {
+            "eta_seconds": None if left is None else round(left),
+            "eta_at": None if left is None else _iso(time.time() + left),
             "udid": self.udid,
             "name": self.name,
             "mode": self.mode,
@@ -286,13 +317,16 @@ class WebApp:
                 elif kind == "waiting":
                     run.passcode_wanted = False
                     run.waiting = True
+                    run.reset_estimate()
                 elif kind == "progress":
                     with contextlib.suppress(TypeError, ValueError):
+                        run.note_percent(float(event.get("percent", 0)))
                         run.percent = max(run.percent, float(event.get("percent", 0)))
                     if run.percent > 0:
                         run.passcode_wanted = False
                 elif kind == "connected":
                     run.waiting = False
+                    run.reset_estimate()
                     run.route_used = str(event.get("route", ""))
                     run.full = bool(event.get("full", False))
 
@@ -634,27 +668,49 @@ def tailscale_address() -> str:
 
 
 def resolve_host(host: Optional[str], tailscale: bool) -> str:
-    if tailscale:
-        return tailscale_address()
-    return host or DEFAULT_HOST
+    return resolve_hosts([host] if host else [], tailscale)[0]
 
 
-def serve(host: str, port: int, app: Optional[WebApp] = None, announce: Optional[Callable[[str], None]] = None) -> None:
-    """Run the web page until interrupted. Blocks."""
+def resolve_hosts(hosts: Optional[list[str]], tailscale: bool) -> list[str]:
+    """The addresses to listen on: the Tailscale one when asked for, plus any given by hand."""
+    wanted = ([tailscale_address()] if tailscale else []) + [h for h in (hosts or []) if h]
+    return list(dict.fromkeys(wanted)) or [DEFAULT_HOST]
+
+
+def serve(
+    host: "str | list[str]", port: int, app: Optional[WebApp] = None, announce: Optional[Callable[[str], None]] = None
+) -> None:
+    """Run the web page until interrupted. Blocks. ``host`` may be several addresses."""
     app = app or WebApp()
+    hosts = [host] if isinstance(host, str) else list(host)
+    servers: list[Server] = []
     try:
-        server = Server(host, port, app)
-    except OSError as exc:
-        raise WebError(f"Cannot listen on {host}:{port}: {exc.strerror or exc}") from exc
+        for one in hosts:
+            try:
+                servers.append(Server(one, port, app))
+            except OSError as exc:
+                raise WebError(f"Cannot listen on {one}:{port}: {exc.strerror or exc}") from exc
+    except WebError:
+        for server in servers:
+            server.server_close()
+        raise
     app.start()
     if announce:
-        announce(server.url)
+        for server in servers:
+            announce(server.url)
+    # One page, several doors: every extra address gets its own listener thread.
+    extras = [threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True) for s in servers[1:]]
+    for thread in extras:
+        thread.start()
     try:
-        server.serve_forever(poll_interval=0.5)
+        servers[0].serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        for server in servers[1:]:
+            server.shutdown()
+        for server in servers:
+            server.server_close()
         app.stop()
 
 
@@ -759,6 +815,12 @@ function when(iso) {
   if (diff < 86400) return Math.round(diff / 3600) + ' h ago';
   return d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 }
+function clock(iso) {
+  const d = new Date(iso), today = new Date();
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (d.toDateString() === today.toDateString()) return time;
+  return d.toLocaleDateString([], { weekday: 'short' }) + ' ' + time;
+}
 function dur(s) {
   if (s < 90) return s + ' s';
   if (s < 5400) return Math.round(s / 60) + ' min';
@@ -805,7 +867,10 @@ function renderRun(run) {
     el('div', { class: 'stat' }, el('b', { text: run.percent > 0 ? run.percent.toFixed(0) + '%' : '—' }), el('span', { text: 'device progress' })),
     el('div', { class: 'stat' }, el('b', { text: bytes(run.written) }), el('span', { text: 'written so far' })),
     el('div', { class: 'stat' }, el('b', { text: run.rate ? bytes(run.rate) + '/s' : '—' }), el('span', { text: 'current speed' })),
-    el('div', { class: 'stat' }, el('b', { text: dur(run.elapsed) }), el('span', { text: 'elapsed' }))));
+    el('div', { class: 'stat' }, el('b', { text: dur(run.elapsed) }), el('span', { text: 'elapsed' })),
+    el('div', { class: 'stat' }, el('b', { text: run.eta_seconds === null ? '—' : 'about ' + dur(run.eta_seconds) }), el('span', { text: 'time left (estimate)' })),
+    el('div', { class: 'stat' }, el('b', { text: run.eta_at ? clock(run.eta_at) : '—' }), el('span', { text: 'finishing around' }))));
+  if (run.eta_seconds === null && !run.waiting && !run.passcode_wanted) card.append(el('div', { class: 'muted', text: 'The time left appears once the device has reported enough progress to judge its pace.' }));
   const log = el('details', {}, el('summary', { text: 'What has happened' }), el('pre', { class: 'log', text: run.log.join('\n') }));
   card.append(log);
   box.append(card);
@@ -835,7 +900,7 @@ function renderDevices(devices) {
     const b = d.backup;
     card.append(el('div', { class: 'muted', style: 'margin-top:8px', text: b
       ? 'Last backup ' + when(b.date) + (b.size !== null ? ' · ' + bytes(b.size) : '') + (b.apps ? ' · ' + b.apps + ' apps' : '')
-      : (d.incomplete ? 'A backup was started and did not finish. What was saved is kept; continuing picks up from there.'
+      : (d.incomplete ? 'A backup was started and did not finish. If it was the first backup of this device, the device sends everything again.'
         : 'No backup on this computer yet. The first one is a full backup and takes a while.') }));
     if (d.schedule) card.append(el('div', { class: 'muted', text: (d.schedule.enabled ? 'Scheduled ' + d.schedule.describe + ' · next ' + when(d.schedule.next_run) : 'Schedule off') + (d.schedule.last_result ? ' · last: ' + d.schedule.last_result : '') }));
     if (d.note) card.append(el('div', { class: 'muted', text: d.note }));

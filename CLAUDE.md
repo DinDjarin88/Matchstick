@@ -20,8 +20,46 @@ each was deleted by the old clean-up. Changed: an unfinished backup is now kept 
 the device never lists it); `metadata_health` reports INCOMPLETE while it exists; `run_backup`
 continues an INCOMPLETE folder (passing `full=False` to the library so the device's own
 Status/Manifest are left alone) and, on a lost link or a stall, waits up to
-`BackupRequest.resume_wait` for the device and runs again in the same process. NOT yet verified
-on hardware: that iOS really skips the files already on disk when it continues.
+`BackupRequest.resume_wait` for the device and runs again in the same process. Verified on
+hardware since: iOS does NOT skip anything when a FIRST backup is continued (it re-sends every
+file, and asks for the passcode again), so a first backup has to get through in one connection.
+Later backups are incremental.
+
+Update, 2026-12-06. Two more first backups died about two hours in, each on a link that was back
+within seconds. Cause found in the library: `ServiceConnection.create_using_tcp` sets keep-alive
+to 3 s idle, 3 s apart, 3 failures, so about twelve seconds of Wi-Fi silence ends the backup.
+`device.use_patient_keepalive` wraps `OSUTIL.set_keepalive` with `PATIENT_KEEPALIVE` (about ten
+minutes); checked on the phone with getsockopt on both the lockdown and a service socket. Whether
+that ends the drops is NOT yet confirmed by a completed run. Also: MBErrorDomain/208 (device
+locked, wants its passcode) now has a plain message and is retried every `LOCKED_RETRY_SECONDS`,
+and the log line for a drop carries the time and the backend's reason. Unrelated to this project
+but it cost a night: the server's GNOME session leaked shared memory until the kernel's OOM killer
+froze the machine; the desktop is now off (`multi-user.target`).
+
+Update, 2026-12-07. The first full backup completed over Wi-Fi (309 GB, 3 h 15 min). The
+keep-alive was not the main cause of the drops. Two things were, both read from the phone's own
+log (`PHOSPHOR_PHONE_LOG=1` copies the relevant lines into `paths.debug_log_file()`):
+
+1. A shared pair record. The server was using the record imported from the Windows laptop, so
+   both had the same HostID. The phone keeps one heartbeat watcher per HostID; whenever the
+   laptop's Apple Mobile Device Service opened a heartbeat, the phone logged "Replacing old
+   hostWatcher" and closed every service of the server's, the backup included. Fix: give the
+   server its own record (plug the phone into the server once; usbmuxd pairs and writes
+   `/var/lib/lockdown/<UDID>.plist`, which also works over Wi-Fi). Route B in the README
+   (importing another computer's record) is therefore only safe while that other computer is off
+   or its Apple service is stopped. The README does not say this yet.
+2. The phone going to sleep on battery: heartbeatd logs `kIOMessageSystemWillSleep`, sends
+   "SleepyTime" and ends the loop. It must be charging for the whole first backup.
+
+Also learned: opening a second service-starting connection from the same host while a backup runs
+(for example a separate syslog client) starts a second heartbeat and kills the backup, so
+`_record_phone_log` uses the backup's own lockdown client. `device.steady_heartbeat` answers the
+heartbeat from its own thread so a busy event loop cannot make a reply late.
+
+Known and not fixed: the phone-log recorder stops capturing after an in-process restart; the
+page's percentage and bytes written do not reset between attempts, and it does not show the
+passcode request on a second attempt; removing an incomplete backup moves it to
+`.Trash-1000` on the backup drive, which then has to be emptied by hand.
 
 ### Original handoff from the cloud session that built it
 
@@ -86,8 +124,8 @@ With an iPhone on a Linux machine, check in this order and fix what does not hol
 4. `phosphor-linux backup --usb` (first full backup), then `phosphor-linux backup --wifi` (incremental).
    Watch: progress percentages arrive (`backup_job._transfer`, the callback value is assumed to be
    0 to 100), the passcode prompt appears on the phone, the result is "Backup complete".
-5. Pull the phone off Wi-Fi mid-backup: the run should fail within a minute or two (TCP keep-alive
-   is set in `device._open_mobdev2`) and the existing backup should still list as complete.
+5. Pull the phone off Wi-Fi mid-backup: the run should fail after about ten minutes (TCP keep-alive,
+   `device.PATIENT_KEEPALIVE`) and the existing backup should still list as complete.
 6. Start a first backup and do not enter the passcode: note how the device and the library behave
    (error, or silence until the stall watchdog fires). Adjust `describe_exception` wording if the
    device returns a recognisable error.

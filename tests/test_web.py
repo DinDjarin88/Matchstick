@@ -392,10 +392,39 @@ def test_web_install_without_tailscale_running_is_a_clear_error(monkeypatch, cap
 
 
 def test_web_serve_prints_the_address_then_stops(monkeypatch, capsys):
-    def fake_serve(host, port, app=None, announce=None):
-        announce(f"http://{host}:{port}/")
+    def fake_serve(hosts, port, app=None, announce=None):
+        for host in hosts:
+            announce(f"http://{host}:{port}/")
 
     monkeypatch.setattr(web, "serve", fake_serve)
     assert cli.main(["web", "serve", "--host", "0.0.0.0", "--port", "8080"]) == 0
     out = capsys.readouterr().out
     assert "http://0.0.0.0:8080/" in out and "Warning: listening on every address" in out
+
+
+def test_time_left_comes_from_how_fast_the_percentage_moves():
+    run = web.Run(udid=UDID, name="Sam's iPhone", mode="auto", route="wifi")
+    assert run.seconds_left(now=0) is None  # nothing reported yet
+    run.note_percent(2.0, now=100.0)
+    run.note_percent(2.2, now=160.0)
+    assert run.seconds_left(now=160.0) is None  # too little movement to judge
+    run.note_percent(12.0, now=1100.0)  # 10 points in 1000 s: 100 s a point, 88 points to go
+    assert run.seconds_left(now=1100.0) == pytest.approx(8800)
+    assert run.seconds_left(now=1400.0) == pytest.approx(8500)  # counts down between reports
+    state = run.to_dict()
+    assert state["eta_seconds"] is not None and state["eta_at"]
+
+    run.waiting = True  # the link dropped: no promise while nothing is moving
+    assert run.seconds_left(now=1400.0) is None and run.to_dict()["eta_at"] is None
+    run.waiting = False
+    run.reset_estimate()  # a new connection starts its own measurement
+    assert run.seconds_left(now=1500.0) is None
+
+
+def test_the_page_can_listen_on_several_addresses(monkeypatch):
+    monkeypatch.setattr(web, "tailscale_address", lambda: "100.64.0.9")
+    assert web.resolve_hosts(["192.168.1.10"], True) == ["100.64.0.9", "192.168.1.10"]
+    assert web.resolve_hosts(["10.0.0.1", "10.0.0.1"], False) == ["10.0.0.1"]
+    assert web.resolve_hosts(None, False) == [web.DEFAULT_HOST]
+    args = cli.build_parser().parse_args(["web", "install", "--tailscale", "--host", "192.168.1.10"])
+    assert cli._web_arguments(args) == ["--tailscale", "--host", "192.168.1.10"]

@@ -12,7 +12,10 @@ import asyncio
 import contextlib
 import errno
 import json
+import logging
+import logging.handlers
 import os
+import re
 import signal
 import sys
 import time
@@ -148,6 +151,7 @@ async def run_backup(request: BackupRequest, emit: Emit) -> BackupOutcome:
 
     def status(text: str) -> None:
         emit({"event": "status", "text": text})
+        log.info("status: %s", text)
 
     with store.file_lock(device_lock_path(udid), blocking=False) as locked:
         if not locked:
@@ -161,17 +165,32 @@ async def run_backup(request: BackupRequest, emit: Emit) -> BackupOutcome:
             began = time.monotonic()
             outcome = await _run_locked(request, root, emit, status)
             quick_failures = 0
+            locked_since: Optional[float] = None
             while outcome.resumable and request.resume_wait > 0:
                 # An unfinished backup stays on disk and the device continues into it, so a
                 # dropped connection costs only the wait, not the data already saved.
-                quick_failures = quick_failures + 1 if time.monotonic() - began < QUICK_FAILURE_SECONDS else 0
+                quick = time.monotonic() - began < QUICK_FAILURE_SECONDS and not _wants_passcode(outcome)
+                quick_failures = quick_failures + 1 if quick else 0
                 if quick_failures >= QUICK_FAILURE_LIMIT:
                     break
+                if not _wants_passcode(outcome):
+                    locked_since = None
+                elif locked_since is None:
+                    locked_since = time.monotonic()
+                elif time.monotonic() - locked_since > request.resume_wait:
+                    break  # locked for the whole waiting time: stop asking
                 emit({"event": "waiting", "reason": outcome.message})
-                status(
-                    "The connection was lost. What was saved so far is kept. Waiting for the device to "
-                    "come back (same Wi-Fi, charging, unlocked)…"
-                )
+                if _wants_passcode(outcome):
+                    status(
+                        f"{_clock()}: the device is locked and wants its passcode. Trying again every "
+                        "few minutes: unlock it and enter the passcode when it asks."
+                    )
+                    await asyncio.sleep(LOCKED_RETRY_SECONDS)
+                else:
+                    status(
+                        f"{_clock()}: the connection was lost ({_reason(outcome)}). Waiting for the "
+                        "device to come back (same Wi-Fi, charging, unlocked)…"
+                    )
                 if not await _wait_for_device(request, request.resume_wait):
                     hours = request.resume_wait / 3600
                     outcome.message += (
@@ -185,6 +204,23 @@ async def run_backup(request: BackupRequest, emit: Emit) -> BackupOutcome:
         except asyncio.CancelledError:
             outcome = BackupOutcome(ok=False, title="Backup Cancelled", message="Cancelled", cancelled=True, udid=udid)
         return outcome
+
+
+LOCKED_RETRY_SECONDS = 180.0  # a locked device refuses at once; ask again this often
+
+
+def _clock() -> str:
+    return time.strftime("%H:%M")
+
+
+def _wants_passcode(outcome: BackupOutcome) -> bool:
+    return "mberrordomain/208" in f"{outcome.details} {outcome.message}".lower()
+
+
+def _reason(outcome: BackupOutcome) -> str:
+    """The backend's own one-line reason for a failure, for the log: it tells drops apart."""
+    lines = [line.strip() for line in (outcome.details or outcome.message or "").splitlines() if line.strip()]
+    return (lines[0] if lines else "no reason given")[:160]
 
 
 QUICK_FAILURE_SECONDS = 120.0
@@ -240,7 +276,10 @@ async def _run_locked(
         elif health_path.is_dir() and not health_path.is_symlink():
             # A backup that lost its connection. The device skips what is already here.
             resuming = True
-            status("Found an unfinished backup. Continuing it…")
+            status(
+                "Found an unfinished backup. If it was this device's first, the device sends "
+                "everything again; only later backups pick up where they stopped."
+            )
         else:
             return _failure(
                 "Incomplete Backup Found",
@@ -278,12 +317,18 @@ async def _run_locked(
             over = "Wi-Fi" if route_used == "Network" else "USB"
             kind = "full" if full else "incremental"
             emit({"event": "connected", "route": route_used, "full": full})
-            status(f"Backing up over {over} ({kind}{', continuing' if resuming else ''})…")
+            status(f"Backing up over {over} ({kind}{', starting again' if resuming else ''})…")
             if full:
                 backups.mark_unfinished(folder)
             # When continuing, leave the metadata the device wrote alone (full=False keeps it);
             # the library still treats the run as full if that metadata is not usable.
-            await _transfer(lockdown, root, full and not resuming, request.stall_timeout, emit)
+            async with device.steady_heartbeat(lockdown) as heartbeat:
+                log.info("heartbeat answered %s", "from its own thread" if heartbeat else "by the backend")
+                try:
+                    await _transfer(lockdown, root, full and not resuming, request.stall_timeout, emit)
+                finally:
+                    if heartbeat is not None:
+                        log.info("heartbeat: %d answered, ended by the device: %s", heartbeat.beats, heartbeat.lost or "no")
     except asyncio.CancelledError:
         raise
     except _Stalled as exc:
@@ -388,6 +433,9 @@ async def _transfer(lockdown: Any, root: Path, full: bool, stall_timeout: float,
         async with Mobilebackup2Service(lockdown) as service:
             await service.backup(full=full, backup_directory=root, progress_callback=on_progress)
 
+    phone_log = asyncio.ensure_future(_record_phone_log(lockdown)) if os.environ.get(PHONE_LOG_ENV) else None
+    if phone_log is not None:
+        await asyncio.sleep(2)  # let it open its service before the backup uses the same client
     task = asyncio.ensure_future(do_backup())
     try:
         while True:
@@ -398,10 +446,11 @@ async def _transfer(lockdown: Any, root: Path, full: bool, stall_timeout: float,
             if stall_timeout > 0 and activity.idle_seconds() > stall_timeout:
                 raise _Stalled(stall_timeout / 60)
     finally:
-        if not task.done():
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
+        for running in (task, phone_log):
+            if running is not None and not running.done():
+                running.cancel()
+                with contextlib.suppress(BaseException):
+                    await running
 
 
 # ---------------------------------------------------------------------------
@@ -409,12 +458,80 @@ async def _transfer(lockdown: Any, root: Path, full: bool, stall_timeout: float,
 # ---------------------------------------------------------------------------
 
 
+DEBUG_LOG_BYTES = 2_000_000
+LOOP_LAG_SECONDS = 3.0  # this process answers the device's heartbeat; note when it could not have
+PHONE_LOG_ENV = "PHOSPHOR_PHONE_LOG"
+# The device's own account of a drop: its heartbeat watcher, lockdown, the backup agent's
+# complaints, Wi-Fi link changes, and processes killed for memory.
+PHONE_LOG_WANTED = re.compile(
+    r" (heartbeatd|lockdownd)[\[(]"
+    r"| BackupAgent2?[\[(].*(rror|fail|cancel|abort|disconnect|lost|timed? ?out)"
+    r"| wifid[\[(].*(deauth|disassoc|link (down|up)|linkdown|linkup|roam(ed| (start|complete)))"
+    r"| kernel.*(jetsam|memorystatus: killing(?!_idle))",
+    re.IGNORECASE,
+)
+
+log = logging.getLogger("phosphor_linux.backup")
+
+
+def start_debug_log() -> Optional[logging.Handler]:
+    """Keep the backend's warnings and each heartbeat from the device in a small file.
+
+    A device ends every connection from this computer when its heartbeat with it fails, and says
+    nothing about why; the backend does, on a logger nobody was reading.
+    """
+    try:
+        path = paths.debug_log_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(path, maxBytes=DEBUG_LOG_BYTES, backupCount=2)
+    except OSError:
+        return None
+    handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+    for name, level in (("pymobiledevice3", logging.WARNING), ("pymobiledevice3.lockdown", logging.DEBUG),
+                        ("phosphor_linux", logging.INFO)):
+        logger = logging.getLogger(name)
+        logger.setLevel(level)
+        logger.addHandler(handler)
+    return handler
+
+
+async def _watch_loop_lag() -> None:
+    while True:
+        before = time.monotonic()
+        await asyncio.sleep(1)
+        late = time.monotonic() - before - 1
+        if late > LOOP_LAG_SECONDS:
+            log.warning("this process was held up for %.1f s and could not answer the device meanwhile", late)
+
+
+async def _record_phone_log(lockdown: Any) -> None:
+    """Copy the device's own log lines about the link into the debug log, over the same client.
+
+    It must be the same client: a second one from this computer would open a second heartbeat,
+    and the device drops the services of the first when that happens.
+    """
+    try:
+        from pymobiledevice3.services.syslog import SyslogService
+
+        async for line in SyslogService(service_provider=lockdown).watch():
+            text = line if isinstance(line, str) else line.decode(errors="replace")
+            if PHONE_LOG_WANTED.search(text):
+                log.info("device: %s", text.strip()[:500])
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # a diagnostic must never be what ends the backup
+        log.warning("the device's log could not be read any further: %r", exc)
+
+
 def run_backup_process(request: BackupRequest, emit: Emit) -> BackupOutcome:
     """Run `run_backup` to completion, turning SIGTERM / SIGINT into a clean cancellation."""
+    start_debug_log()
 
     async def main() -> BackupOutcome:
         loop = asyncio.get_running_loop()
+        lag = asyncio.ensure_future(_watch_loop_lag())
         task = asyncio.ensure_future(run_backup(request, emit))
+        task.add_done_callback(lambda _done: lag.cancel())
         for signum in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(NotImplementedError, ValueError):
                 loop.add_signal_handler(signum, task.cancel)

@@ -14,9 +14,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import logging
 import plistlib
 import re
 import socket
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
@@ -147,6 +149,12 @@ def describe_exception(exc: BaseException) -> tuple[str, bool]:
             "This computer is not trusted by the device. Connect it with a cable, unlock it, "
             "and tap Trust when prompted.",
             False,
+        )
+    if "mberrordomain/208" in lower or "'errorcode': 208" in lower:
+        return (
+            "The device is locked and was waiting for its passcode, so it did not start the backup. "
+            "Unlock it and enter the passcode when it asks.",
+            True,
         )
     if name in ("NoDeviceConnectedError", "DeviceNotFoundError"):
         return ("The device is not reachable right now.", True)
@@ -389,10 +397,13 @@ async def scan_wifi(timeout: float = WIFI_BROWSE_TIMEOUT) -> list[Device]:
         error = exc
 
     for udid, known in known_devices.load().items():
-        if known.static_address and not any(same_udid(d.udid, udid) for d in found):
-            probed = await probe_address(udid, known.static_address)
+        if any(same_udid(d.udid, udid) for d in found):
+            continue
+        for host in known_devices.split_addresses(known.static_address):
+            probed = await probe_address(udid, host)
             if probed is not None:
                 found.append(probed)
+                break
 
     try:
         for device in await scan_remotepairing(timeout):
@@ -537,6 +548,43 @@ async def has_trust(udid: str) -> bool:
     return remote_record_for(udid) is not None or await has_pair_record(udid)
 
 
+# Seconds of quiet before the first keep-alive probe, seconds between probes, and how many may go
+# unanswered. The library's own values (3, 3, 3) give up after about twelve seconds, which ends a
+# backup on any brief Wi-Fi hiccup: a phone moving between mesh access points, or its radio
+# dozing. These ride out about ten minutes; TCP then carries on where it was.
+PATIENT_KEEPALIVE = (30, 30, 20)
+
+
+def use_patient_keepalive() -> bool:
+    """Make every connection the library opens from now on tolerate a short loss of the link.
+
+    The library applies its keep-alive values inside ``ServiceConnection.create_using_tcp`` with
+    no way to pass others, so its ``set_keepalive`` is wrapped. False when the library no longer
+    has that hook (the short default then stays in force).
+    """
+    try:
+        from pymobiledevice3 import service_connection
+    except Exception:
+        return False
+    osutil = getattr(service_connection, "OSUTIL", None)
+    original = getattr(osutil, "set_keepalive", None)
+    if original is None:
+        return False
+    if getattr(original, "phosphor_patient", False):
+        return True
+    idle, interval, fails = PATIENT_KEEPALIVE
+
+    def set_keepalive(sock: Any, *_args: Any, **_kwargs: Any) -> None:
+        original(sock, after_idle_sec=idle, interval_sec=interval, max_fails=fails)
+
+    set_keepalive.phosphor_patient = True  # type: ignore[attr-defined]
+    try:
+        osutil.set_keepalive = set_keepalive
+    except Exception:
+        return False
+    return True
+
+
 async def _open_mobdev2(udid: str, browse_timeout: float) -> Optional[Any]:
     from phosphor_linux import known_devices
     from pymobiledevice3.lockdown import create_using_mobdev2, create_using_tcp
@@ -554,7 +602,10 @@ async def _open_mobdev2(udid: str, browse_timeout: float) -> Optional[Any]:
         # works, so try an address set by hand, then the one the device last answered on. The
         # device has to prove it is the right one: its UDID is checked on connect.
         remembered = known_devices.get(udid)
-        hosts = [remembered.static_address, remembered.address] if remembered is not None else []
+        hosts = (
+            [*known_devices.split_addresses(remembered.static_address), remembered.address]
+            if remembered is not None else []
+        )
         for host in dict.fromkeys(h for h in hosts if h):
             with contextlib.suppress(Exception):
                 found = await asyncio.wait_for(create_using_mobdev2(hostname=host, udid=udid), timeout=10)
@@ -563,8 +614,9 @@ async def _open_mobdev2(udid: str, browse_timeout: float) -> Optional[Any]:
         return None
     hostname, record = found.hostname, found.pair_record
     # The browse-time client has no TCP keep-alive. Reconnect with it on so a phone that walks
-    # out of range fails the backup within a minute or so rather than hanging it for hours.
+    # out of range fails the backup after some minutes rather than hanging it for hours.
     await found.close()
+    use_patient_keepalive()
     lockdown = await create_using_tcp(hostname=hostname, autopair=False, pair_record=record, keep_alive=True)
     if not lockdown.paired or not lockdown.udid or not same_udid(lockdown.udid, udid):
         await lockdown.close()
@@ -592,6 +644,119 @@ async def _open_remotepairing(udid: str) -> Optional[tuple[Any, Callable[[], Awa
             await tunnel.aclose()
         return None
     return rsd, tunnel.aclose
+
+
+class _HeartbeatThread:
+    """Answer the device's heartbeat from a thread of its own.
+
+    Over Wi-Fi the device sends ``Marco`` every ten seconds and ends every connection from this
+    computer when ``Polo`` is not back within about that long again (measured on an iPhone 13,
+    iOS 18.5: a fifteen second delay was enough). The library answers from the same event loop that
+    receives the backup, where one slow step would cost the whole backup. Here nothing else runs.
+    """
+
+    def __init__(self, hostname: str, pair_record: Any) -> None:
+        self.hostname, self.pair_record = hostname, pair_record
+        self.ready = threading.Event()
+        self.error: Optional[BaseException] = None
+        self.lost: Optional[str] = None  # why the device stopped the heartbeat, once it has
+        self.beats = 0
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._task: Optional[asyncio.Task[None]] = None
+        self._thread = threading.Thread(target=self._run, name="phosphor-heartbeat", daemon=True)
+
+    def start(self, timeout: float = 20.0) -> bool:
+        self._thread.start()
+        return self.ready.wait(timeout) and self.error is None
+
+    def stop(self) -> None:
+        loop, task = self._loop, self._task
+        if loop is not None and task is not None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(task.cancel)
+        self._thread.join(timeout=10)
+
+    def _run(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        try:
+            self._task = self._loop.create_task(self._answer())
+            self._loop.run_until_complete(self._task)
+        except BaseException as exc:  # cancelled on stop, or the device went away
+            if not isinstance(exc, asyncio.CancelledError) and self.error is None:
+                self.error = exc
+        finally:
+            self.ready.set()
+            self._loop.close()
+
+    async def _answer(self) -> None:
+        from pymobiledevice3.lockdown import create_using_tcp
+
+        client = service = None
+        try:
+            try:
+                client = await create_using_tcp(
+                    hostname=self.hostname, autopair=False, pair_record=self.pair_record, keep_alive=True
+                )
+                service = await client.start_lockdown_service(HEARTBEAT_SERVICE)
+            except BaseException as exc:
+                self.error = exc
+                raise
+            self.ready.set()
+            try:
+                while True:
+                    await service.recv_plist()
+                    await service.send_plist({"Command": "Polo"})
+                    self.beats += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.lost = f"{type(exc).__name__}: {exc}".strip(": ")
+                logging.getLogger(__name__).warning(
+                    "the device ended the heartbeat after %d beats (%s); it will now drop this "
+                    "computer's connections", self.beats, self.lost,
+                )
+        finally:
+            for closing in (service, client):
+                if closing is not None:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(closing.close(), timeout=3)
+
+
+HEARTBEAT_SERVICE = "com.apple.mobile.heartbeat"
+
+
+@contextlib.asynccontextmanager
+async def steady_heartbeat(lockdown: Any) -> AsyncIterator[Optional[_HeartbeatThread]]:
+    """Keep the device's heartbeat answered from its own thread while ``lockdown`` is in use.
+
+    Only for a client that reaches the device directly over Wi-Fi, and only before it has started
+    a service. The client's own heartbeat is switched off, because the device keeps one per
+    computer and a second one ends the services under the first. Yields None, changing nothing,
+    for USB, for the tunnel, and when the library no longer looks the way this expects.
+    """
+    usable = (
+        all(hasattr(lockdown, name) for name in ("_heartbeat", "_ensure_heartbeat", "hostname", "pair_record"))
+        and getattr(lockdown, "_heartbeat", None) is None
+    )
+    if not usable:
+        yield None
+        return
+    thread = _HeartbeatThread(lockdown.hostname, lockdown.pair_record)
+    started = await asyncio.get_running_loop().run_in_executor(None, thread.start)
+    if not started:
+        thread.stop()
+        yield None  # the library's own heartbeat takes over, as before
+        return
+    # A pending future is what the client checks to see that a heartbeat is being answered.
+    stand_in = asyncio.get_running_loop().create_future()
+    lockdown._heartbeat = stand_in
+    try:
+        yield thread
+    finally:
+        if getattr(lockdown, "_heartbeat", None) is stand_in:
+            lockdown._heartbeat = None
+        stand_in.cancel()
+        await asyncio.get_running_loop().run_in_executor(None, thread.stop)
 
 
 @contextlib.asynccontextmanager

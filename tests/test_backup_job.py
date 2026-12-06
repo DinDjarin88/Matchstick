@@ -114,7 +114,7 @@ def test_an_unfinished_backup_is_continued_not_refused(root, fake_device, monkey
     outcome, events = run(BackupRequest(UDID, root))
     assert outcome.ok and outcome.full
     assert (folder / "leftover").exists()  # what was already saved stays for the device to skip
-    assert {"event": "status", "text": "Found an unfinished backup. Continuing it…"} in events
+    assert any(e.get("text", "").startswith("Found an unfinished backup.") for e in events)
     assert FakeService.calls[-1]["full"] is False  # the device's own metadata is left alone
 
 
@@ -327,3 +327,73 @@ def test_child_that_dies_without_a_result_is_a_failure(root, monkeypatch):
     monkeypatch.setattr(backup_job, "backup_command", lambda request: [sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"])
     outcome = asyncio.run(backup_job.spawn_backup(BackupRequest(UDID, root)))
     assert not outcome.ok and "ended unexpectedly" in outcome.message and "boom" in outcome.details
+
+
+def test_a_locked_device_is_asked_again_until_it_is_unlocked(root, fake_device, monkeypatch):
+    monkeypatch.setattr(backup_job, "LOCKED_RETRY_SECONDS", 0.01)
+    real_backup = FakeService.backup
+    locked = "The device reported an error: {'ErrorCode': 208, 'ErrorDescription': 'Device locked (MBErrorDomain/208)'}."
+
+    async def backup(self, full, backup_directory, progress_callback):
+        # Locked for more attempts than a run of quick drops would be allowed.
+        if len(FakeService.calls) < backup_job.QUICK_FAILURE_LIMIT + 2:
+            FakeService.calls.append({"full": full})
+            raise RuntimeError(locked)
+        await real_backup(self, full, backup_directory, progress_callback)
+
+    monkeypatch.setattr(FakeService, "backup", backup)
+    outcome, events = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI))
+    assert outcome.ok and len(FakeService.calls) == backup_job.QUICK_FAILURE_LIMIT + 3
+    texts = [e.get("text", "") for e in events]
+    assert any("wants its passcode" in t for t in texts) and not any("MBErrorDomain" in t for t in texts)
+
+
+def test_a_device_locked_for_the_whole_wait_is_given_up_on_in_plain_words(root, fake_device, monkeypatch):
+    monkeypatch.setattr(backup_job, "LOCKED_RETRY_SECONDS", 0.01)
+
+    async def backup(self, full, backup_directory, progress_callback):
+        FakeService.calls.append({"full": full})
+        raise RuntimeError("The device reported an error: {'ErrorCode': 208, 'ErrorDescription': 'x (MBErrorDomain/208)'}.")
+
+    monkeypatch.setattr(FakeService, "backup", backup)
+    outcome, _ = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI, resume_wait=0.05))
+    assert not outcome.ok and outcome.message.startswith("The device is locked") and len(FakeService.calls) > 1
+
+
+def test_a_dropped_connection_is_logged_with_its_time_and_reason(root, fake_device, monkeypatch):
+    monkeypatch.setattr(backup_job, "RESUME_POLL_SECONDS", 0.01)
+    FakeService.behaviour = "lost"
+    outcome, events = run(BackupRequest(UDID, root, route=device.ROUTE_WIFI))
+    lost = [e["text"] for e in events if "the connection was lost (" in e.get("text", "")]
+    assert lost and lost[0][2] == ":" and "Error" in lost[0]
+
+
+def test_the_backup_process_keeps_a_debug_log_of_the_link(root, fake_device, sandbox, monkeypatch):
+    import logging
+
+    from phosphor_linux import paths
+
+    handler = backup_job.start_debug_log()
+    try:
+        logging.getLogger("pymobiledevice3.lockdown").warning("lost the heartbeat with X")
+        FakeService.behaviour = "lost"
+        run(BackupRequest(UDID, root, route=device.ROUTE_WIFI, resume_wait=0))
+    finally:
+        for name in ("pymobiledevice3", "pymobiledevice3.lockdown", "phosphor_linux"):
+            logging.getLogger(name).removeHandler(handler)
+        handler.close()
+    text = paths.debug_log_file().read_text()
+    assert "lost the heartbeat with X" in text and "status: " in text
+
+
+def test_only_the_devices_lines_about_the_link_are_kept():
+    keep = backup_job.PHONE_LOG_WANTED.search
+    assert keep("Dec  6 11:55:27 Phone heartbeatd[8747] <Notice>: Ended loop for <HostWatcher: 0x1> [1 192.168.1.10:41968]")
+    assert keep("Dec  6 11:55:27 Phone BackupAgent2[9629] <Error>: Connection lost to host")
+    assert keep("Dec  6 11:55:27 Phone kernel[0] <Notice>: memorystatus: killing_specific_process pid 1 [BackupAgent2] (per-process-limit)")
+    assert not keep("Dec  6 11:55:18 Phone BackupAgent2[9629] <Notice>: =scanning= Found 20000 files (AppDomain)")
+    assert not keep("Dec  6 11:55:18 Phone terminusd[7935] <Notice>: Receiving IKEv2 packet #1635")
+    # Chatter that filled the log on the first real run.
+    assert not keep("Dec  6 13:00:31 Phone nanotimekitcompaniond(NanoTimeKit)[8076] <Notice>: NTKJetsamMonitor: 1 transactions")
+    assert not keep("Dec  6 13:10:53 Phone wifid(WiFiPolicy)[7739] <Notice>: __WiFiDeviceManagerEvaluateAPEnvironment: WiFiRoam : BSS List info")
+    assert not keep("Dec  6 13:07:36 Phone kernel[0] <Notice>: memorystatus: killing_idle_process pid 9814 [appleidsetupd]")

@@ -435,16 +435,23 @@ def test_address_command(capsys, monkeypatch, records):
     async def probe(udid, host, timeout=8.0):
         return Device(udid=udid, connection=NETWORK, name="Sam's iPhone", paired=True) if host == "10.0.5.20" else None
 
+    from phosphor_linux import known_devices as known_devices_module
+
     monkeypatch.setattr(device, "has_pair_record", has_record)
     monkeypatch.setattr(device, "probe_address", probe)
     assert cli.main(["address", UDID, "10.0.5.20"]) == 0
     assert "It answered there just now (Sam's iPhone)." in capsys.readouterr().out
     assert cli.main(["address", UDID, "10.0.5.99"]) == 0
-    assert "did not answer there just now" in capsys.readouterr().out
+    assert "did not answer just now" in capsys.readouterr().out
     assert cli.main(["address", UDID]) == 0
     assert "fixed address 10.0.5.99" in capsys.readouterr().out
+    # One address per network the device may be on, tried in the order given.
+    assert cli.main(["address", UDID, "10.0.5.99", "10.0.5.20"]) == 0
+    out = capsys.readouterr().out
+    assert "10.0.5.99: no answer just now" in out and "10.0.5.20: answered just now" in out
+    assert known_devices_module.get(UDID).static_address == "10.0.5.99, 10.0.5.20"
     assert cli.main(["address", UDID, "--clear"]) == 0
-    from phosphor_linux import known_devices
+    known_devices = known_devices_module
     assert known_devices.get(UDID).static_address == ""
 
 

@@ -607,3 +607,29 @@ def test_pymobiledevice3_still_has_the_cable_free_api_we_call():
     assert inspect.isgeneratorfunction(iter_remote_pair_records_by_identifier)
     assert inspect.iscoroutinefunction(RemoteServiceDiscoveryService.get_value)
     assert isinstance(tunnel_service.RemotePairingTunnelService.remote_identifier, property)
+
+
+def test_several_fixed_addresses_are_split_in_order():
+    split = known_devices.split_addresses
+    assert split("192.168.1.42, 100.64.0.5") == ["192.168.1.42", "100.64.0.5"]
+    assert split("10.0.5.20") == ["10.0.5.20"] and split("") == []
+    assert split("a b,a") == ["a", "b"]
+
+
+def test_connections_ride_out_a_short_loss_of_the_link(monkeypatch):
+    """The library gives up after about twelve seconds of silence; a backup must outlast a Wi-Fi hiccup."""
+    import socket
+
+    from pymobiledevice3 import service_connection
+
+    monkeypatch.setattr(service_connection.OSUTIL, "set_keepalive", type(service_connection.OSUTIL).set_keepalive.__get__(service_connection.OSUTIL))
+    assert device.use_patient_keepalive() and device.use_patient_keepalive()  # the second call wraps nothing more
+    idle, interval, fails = device.PATIENT_KEEPALIVE
+    assert idle + interval * fails >= 300
+    with socket.socket() as sock:
+        service_connection.OSUTIL.set_keepalive(sock)  # called the way the library calls it
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == idle
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == interval
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == fails

@@ -22,9 +22,16 @@ class KnownDevice:
     product_type: str = ""
     ios_version: str = ""
     address: str = ""  # last address it answered on over Wi-Fi
-    static_address: str = ""  # an address the person set, tried whenever Bonjour does not find the device
+    # Addresses the person set, tried in order whenever Bonjour does not find the device. Several
+    # are separated by commas: one per network the device may be on (home Wi-Fi, a VPN address).
+    static_address: str = ""
     remote_record: str = ""  # identifier of its wireless (RemotePairing) record, when paired without a cable
     last_seen: str = ""
+
+
+def split_addresses(text: str) -> list[str]:
+    """The addresses in a ``static_address`` value, in order, without repeats."""
+    return list(dict.fromkeys(part for part in str(text or "").replace(",", " ").split() if part))
 
 
 _TEXT_FIELDS = tuple(f.name for f in fields(KnownDevice) if f.name != "udid")

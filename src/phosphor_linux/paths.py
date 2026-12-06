@@ -25,6 +25,11 @@ def state_dir() -> Path:
     return _xdg("XDG_STATE_HOME", ".local/state") / APP_DIR_NAME
 
 
+def debug_log_file() -> Path:
+    """What the backup process saw go wrong on the link, kept so a drop can be explained afterwards."""
+    return state_dir() / "backup-debug.log"
+
+
 def locks_dir() -> Path:
     return state_dir() / "locks"
 

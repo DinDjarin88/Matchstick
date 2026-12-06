@@ -235,7 +235,8 @@ phosphor-linux pair --wireless [--name N] [--port P]   pair with a code, no cabl
 phosphor-linux trust export [DEVICE] [-o FILE]     write the pair record, to carry to another computer
 phosphor-linux trust import FILE [--udid U] [--address HOST]
 phosphor-linux trust list | forget DEVICE
-phosphor-linux address DEVICE [HOST] [--clear]     where to find a device when Bonjour cannot
+phosphor-linux address DEVICE [HOST ...] [--clear] where to find a device when Bonjour cannot;
+                                                   several addresses are tried in order
 phosphor-linux wifi on|off [DEVICE]                cable-free backups on or off
 phosphor-linux backup [DEVICE] [--wifi|--usb] [--full] [--discard-incomplete] [--resume-wait MINUTES]
 phosphor-linux encryption status|on|off|change [DEVICE]

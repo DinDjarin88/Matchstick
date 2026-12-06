@@ -276,14 +276,21 @@ async def cmd_address(args: argparse.Namespace) -> int:
         last = known.address if known else ""
         print(f"{label}: fixed address {fixed or 'not set'}" + (f", last seen at {last}" if last else ""))
         return 0
-    known_devices.update(udid, lambda entry: setattr(entry, "static_address", args.host))
-    print(f"{label}: will be looked for at {args.host} whenever Bonjour does not find it.")
+    hosts = known_devices.split_addresses(" ".join(args.host))
+    known_devices.update(udid, lambda entry: setattr(entry, "static_address", ", ".join(hosts)))
+    where = hosts[0] if len(hosts) == 1 else "these addresses, in this order: " + ", ".join(hosts)
+    print(f"{label}: will be looked for at {where} whenever Bonjour does not find it.")
     if await device.has_pair_record(udid):
-        probed = await device.probe_address(udid, args.host)
-        if probed is not None:
-            print(f"It answered there just now ({probed.display_name}).")
-        else:
-            print("It did not answer there just now. Check the address, and that the device is awake and has")
+        answered = False
+        for host in hosts:
+            probed = await device.probe_address(udid, host)
+            answered = answered or probed is not None
+            if len(hosts) > 1:
+                print(f"  {host}: " + ("answered just now" if probed is not None else "no answer just now"))
+            elif probed is not None:
+                print(f"It answered there just now ({probed.display_name}).")
+        if not answered:
+            print("It did not answer just now. Check the address, and that the device is awake and has")
             print("Wi-Fi backups switched on. Give it a DHCP reservation on your router so the address stays put.")
     else:
         print("Note: this computer holds no pair record for that device yet (phosphor-linux trust import).")
@@ -652,8 +659,8 @@ def _web_arguments(args: argparse.Namespace) -> list[str]:
     arguments: list[str] = []
     if args.tailscale:
         arguments.append("--tailscale")
-    elif args.host:
-        arguments += ["--host", args.host]
+    for host in args.host or []:
+        arguments += ["--host", host]
     if args.port != web.DEFAULT_PORT:
         arguments += ["--port", str(args.port)]
     return arguments
@@ -674,23 +681,25 @@ def _print_web_status(status: systemd.TimerStatus) -> None:
 def cmd_web(args: argparse.Namespace) -> int:
     action = args.action
     if action == "serve":
-        host = web.resolve_host(args.host, args.tailscale)
+        hosts = web.resolve_hosts(args.host, args.tailscale)
 
         def announce(url: str) -> None:
             print(f"Phosphor web page: {url}", flush=True)
-            if host in ("0.0.0.0", "::"):
-                print("Warning: listening on every address. Anyone who can reach this computer can start a backup.", flush=True)
-            print("No login: keep this address private (a tailnet is fine). Press Ctrl-C to stop.", flush=True)
 
-        web.serve(host, args.port, announce=announce)
+        if any(host in ("0.0.0.0", "::") for host in hosts):
+            print("Warning: listening on every address. Anyone who can reach this computer can start a backup.", flush=True)
+        print("No login: anyone who can reach these addresses can start or stop a backup, so keep them to "
+              "networks you trust (a tailnet, your home network). Press Ctrl-C to stop.", flush=True)
+        web.serve(hosts, args.port, announce=announce)
         return 0
     if action == "install":
         # Resolve now too, so a typo or a stopped Tailscale is reported here and not only in the journal.
-        host = web.resolve_host(args.host, args.tailscale)
+        hosts = web.resolve_hosts(args.host, args.tailscale)
         status = systemd.install_web(_web_arguments(args))
         _print_web_status(status)
         if status.running:
-            print(f"Open: http://{host}:{args.port}/")
+            for host in hosts:
+                print(f"Open: http://{host}:{args.port}/")
         return 0 if status.running or not status.available else 1
     if action == "uninstall":
         _print_web_status(systemd.uninstall_web())
@@ -763,7 +772,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("address", help="Set where to find a device when Bonjour cannot (other subnet, container)")
     p.add_argument("device", help="UDID, the end of one, or the device's name")
-    p.add_argument("host", nargs="?", help="IP address or hostname; omit to show the current one")
+    p.add_argument("host", nargs="*", help="IP address or hostname; several are tried in this order "
+                                           "(one per network the device may be on); omit to show the current ones")
     p.add_argument("--clear", action="store_true")
     p.set_defaults(func=cmd_address, is_async=True)
 
@@ -867,9 +877,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("install", "Run the web page in the background, now and after reboots (systemd user service)"),
     ):
         w = wsub.add_parser(name, help=text)
-        w.add_argument("--host", help=f"Address to listen on (default {web.DEFAULT_HOST}, this computer only)")
+        w.add_argument("--host", action="append",
+                       help=f"Address to listen on (default {web.DEFAULT_HOST}, this computer only). Repeat it, or "
+                            "combine it with --tailscale, to listen on several")
         w.add_argument("--port", type=int, default=web.DEFAULT_PORT, help=f"Port (default {web.DEFAULT_PORT})")
-        w.add_argument("--tailscale", action="store_true", help="Listen on this computer's Tailscale address only")
+        w.add_argument("--tailscale", action="store_true", help="Listen on this computer's Tailscale address")
     wsub.add_parser("uninstall", help="Stop and remove the background web page service")
     wsub.add_parser("status", help="Is the background web page service running?")
     p.set_defaults(func=cmd_web, is_async=False)
