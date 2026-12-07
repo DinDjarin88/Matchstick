@@ -159,8 +159,8 @@ matchstick doctor
 ### A web page instead of the command line
 
 For a server you reach from a phone, Matchstick can serve a small page: which devices it sees (each
-with a drawing of the device and what it reports about itself: model, iOS, storage, battery,
-serial number), the last backup of each, a button to back up now, live progress (including bytes written while the
+with a picture of the device showing its own home screen, and what it reports about itself: model,
+iOS, storage, battery, serial number), the last backup of each, a button to back up now, live progress (including bytes written while the
 device's own percentage still says zero, and a notice when the device is waiting for its
 passcode), a stop button, and recent runs.
 
@@ -170,6 +170,19 @@ matchstick web install --tailscale        # keep it running in the background, a
 matchstick web password                   # make the page ask for a password
 matchstick web status | uninstall
 ```
+
+The picture in a device's card has two parts. The screen is the device's own: while the page is
+running, a scan asks a reachable, trusted device for its wallpaper, its dock and its first page of
+apps (the same SpringBoard service other device managers use; it needs no jailbreak), at most
+every half hour and never during a backup. The last answer is kept in
+`~/.local/state/matchstick/screens/` so it still shows while the device is away, and is served
+only to the device's account and to admins. The body is drawn by the page to the model's shape.
+Matchstick ships no product photographs, because they belong to their makers; if you have
+pictures you may use, put them in `~/.config/matchstick/device-images/` as `<ProductType>.png`
+(for example `iPhone14,5.png`; jpg and webp work too) or `<ProductType>-<colour code>.png`, and the
+page shows them instead. A file of the same name ending in `.json` with
+`{"screen": [left, top, width, height]}` (percentages of the picture) tells the page where to lay
+the home screen over it.
 
 `--tailscale` binds the page to this computer's [Tailscale](https://tailscale.com) address, so
 only devices on your tailnet can open it. Without it the page listens on `127.0.0.1` only; use

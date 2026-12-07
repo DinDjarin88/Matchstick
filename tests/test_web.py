@@ -944,3 +944,35 @@ def test_quotas_are_kept_with_the_account(monkeypatch, capsys):
     assert cli.main(["web", "account", "list"]) == 0 and "storage quota: 1.5 TB" in capsys.readouterr().out
     assert cli.main(["web", "account", "quota", "sam", "plenty"]) != 0 and webauth.load().get("sam").quota == 1500 * 10**9
     assert cli.main(["web", "account", "quota", "sam", "none"]) == 0 and webauth.load().get("sam").quota is None
+
+
+def test_pictures_of_a_device_go_only_to_who_may_see_it(served, monkeypatch):
+    from matchstick import homescreen
+
+    homescreen.save(UDID, [], [], b"\x89PNG wallpaper", {"com.example.app": b"\x89PNG icon"})
+    icon = homescreen.icon_name("com.example.app")
+    folder = homescreen.images_dir()
+    folder.mkdir(parents=True)
+    (folder / "iPhone14,5.png").write_bytes(b"\x89PNG body")
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    webauth.add_account("kim", "kims password")
+    webauth.assign(UDID, "sam")
+    url, _ = served()
+    admin, sam, kim = sign_in(url, "correct horse"), sign_in(url, "sams password", "sam"), sign_in(url, "kims password", "kim")
+    wait_for(lambda: seen(url, sam)["devices"])
+
+    shown = seen(url, sam)["devices"][0]
+    assert shown["screen"]["wallpaper"] is True and shown["image"] == {"stamp": shown["image"]["stamp"], "screen": None}
+    for cookie in (sam, admin):
+        status, headers, body = call(url, f"/api/picture/{UDID}/wallpaper?v=1", cookie=cookie)
+        assert status == 200 and body == b"\x89PNG wallpaper" and headers["Content-Type"] == "image/png"
+        assert headers["Cache-Control"].startswith("private")
+        assert call(url, f"/api/picture/{UDID}/{icon}", cookie=cookie)[2] == b"\x89PNG icon"
+        assert call(url, f"/api/picture/{UDID}/body", cookie=cookie)[2] == b"\x89PNG body"
+    for path in (f"/api/picture/{UDID}/wallpaper", f"/api/picture/{UDID}/{icon}", f"/api/picture/{UDID}/body"):
+        assert call(url, path, cookie=kim)[0] == 404  # not hers: as if it were not there
+        assert call(url, path)[0] == 401
+    for path in (f"/api/picture/{UDID}/layout.json", f"/api/picture/{UDID}/..%2Fx", f"/api/picture/{UDID}", "/api/picture/x/wallpaper",
+                 f"/api/picture/{OTHER}/wallpaper", f"/api/picture/{UDID}/wallpaper/extra"):
+        assert call(url, path, cookie=admin)[0] == 404, path

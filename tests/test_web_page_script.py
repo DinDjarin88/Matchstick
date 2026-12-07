@@ -113,7 +113,7 @@ def a_device(udid: str, name: str, owner=None, **more) -> dict:
         "udid": udid, "name": name, "model": "iPhone 13", "ios_version": "18.5", "visible": True, "routes": ["Wi-Fi"],
         "address": "192.168.1.42", "paired": True, "trusted": True, "wifi_enabled": True, "will_encrypt": False, "note": "",
         "busy": False, "owner": owner, "incomplete": False, "schedule": None, "product_type": "iPhone14,5",
-        "last_seen": "2026-01-01T11:00:00+00:00",
+        "last_seen": "2026-01-01T11:00:00+00:00", "screen": None, "image": None,
         "details": {"serial": "F2LXXXXXXX", "battery": "81", "charging": "yes", "capacity": "128000000000",
                     "free": "32000000000", "build": "22F76", "model_number": "MLPG3", "region": "X/A"},
         "backup": {"date": "2026-01-01T10:00:00+00:00", "size": 1000, "encrypted": False, "full": True, "apps": 3, "path": "/b"},
@@ -252,6 +252,9 @@ def test_usage_updates_without_rebuilding_the_forms():
     assert page.run(typed) == 1
 
 
+FRAME = "find(byId('devices'), 'div').filter(function (n) { return /^(phone|photo)/.test(n.className); })[0]"
+
+
 def test_a_device_card_shows_its_picture_and_what_is_known_about_it():
     page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone")]))
     card = page.text("devices")
@@ -259,25 +262,59 @@ def test_a_device_card_shows_its_picture_and_what_is_known_about_it():
                  "Serial number F2LXXXXXXX", "Model number MLPG3 X/A", "Identifier iPhone14,5", "Last seen now", f"UDID {UDID}",
                  "Backup size 1.0 KB", "Device storage: 96.0 GB used of 128 GB", "Connected", "81%"):
         assert fact in card, fact
-    assert page.run("find(byId('devices'), 'svg')[0].attrs['class']") == "pic lit"
-    assert page.run("find(byId('devices'), 'svg')[0].attrs['aria-label']") == "iPhone 13, reachable"
+    assert page.run(FRAME + ".className") == "phone notch lit"
+    assert page.run(FRAME + ".attrs['aria-label']") == "iPhone 13, reachable"
     assert page.run("find(byId('devices'), 'div').filter(function (n) { return n.style.cssText === 'width:75.0%'; }).length") == 1
 
     away = a_device(UDID, "Sam's iPhone", visible=False, routes=[], details={}, backup=None, product_type="")
     page = Page(web.PAGE, a_state(devices=[away]))
     card = page.text("devices")
     assert "Not reachable now" in card and "Last backup none yet" in card and "Battery" not in card and "Device storage" not in card
-    assert page.run("find(byId('devices'), 'svg')[0].attrs['class']") == "pic"
+    assert page.run(FRAME + ".className") == "phone island"
 
 
-def test_the_picture_follows_the_model():
+def test_the_drawn_body_follows_the_model_and_takes_the_colour_of_the_case():
     shapes = {"iPad13,1": "tablet", "iPhone9,3": "button", "iPhone10,1": "button", "iPhone10,3": "notch", "iPhone12,8": "button",
               "iPhone14,5": "notch", "iPhone14,6": "button", "iPhone15,2": "island", "iPhone17,3": "island", "iPod9,1": "button",
               "": "island", "Watch6,1": "island"}
-    shape_drawn = (
-        "(function () { var art = find(byId('devices'), 'svg')[0]; if (art.attrs.viewBox === '0 0 150 200') return 'tablet';"
-        " if (find(art, 'circle').length) return 'button'; return find(art, 'rect')[2].attrs.y === 6 ? 'notch' : 'island'; })()"
-    )
     for product, shape in shapes.items():
         page = Page(web.PAGE, a_state(devices=[a_device(UDID, "A device", product_type=product, details={})]))
-        assert page.run(shape_drawn) == shape, product
+        assert page.run(FRAME + ".className") == f"phone {shape} lit", product
+
+    for details, style in (({"enclosure": "#e1e4e3"}, "--case:#e1e4e3"), ({"colour": "#3b3b3c", "enclosure": "2"}, "--case:#3b3b3c"),
+                           ({"enclosure": "2", "colour": "1"}, None), ({"enclosure": "red; background:url(x)"}, None)):
+        page = Page(web.PAGE, a_state(devices=[a_device(UDID, "A device", details=details)]))
+        assert page.run(FRAME + ".style.cssText") == style, details
+
+
+def test_the_screen_shows_the_home_screen_the_device_gave():
+    icon = "a" * 40
+    screen = {"stamp": 77, "wallpaper": True,
+              "dock": [{"kind": "app", "name": "Phone", "icon": icon, "w": 1, "h": 1}],
+              "page": [{"kind": "app", "name": "Notes", "icon": "b" * 40, "w": 1, "h": 1},
+                       {"kind": "app", "name": "No icon yet", "icon": "", "w": 1, "h": 1},
+                       {"kind": "folder", "name": "Work", "icon": "", "w": 1, "h": 1},
+                       {"kind": "widget", "name": "Weather", "icon": "", "w": 4, "h": 2}]}
+    page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone", screen=screen)]))
+    images = json.loads(page.run(
+        "JSON.stringify(find(byId('devices'), 'img').map(function (n) { return [n.className, n.attrs.src, n.attrs.alt]; }))"))
+    assert images == [["wall", f"/api/picture/{UDID}/wallpaper?v=77", ""],
+                      ["app", f"/api/picture/{UDID}/{'b' * 40}", "Notes"], ["app", f"/api/picture/{UDID}/{icon}", "Phone"]]
+    tiles = json.loads(page.run("JSON.stringify(find(byId('devices'), 'span').map(function (n) { return n.className; }))"))
+    assert "app blank" in tiles and "app widget w4 h2" in tiles and tiles.count("app blank") == 2
+    assert "81%" not in page.text("devices").split("Connected")[0]  # the battery number gives way to the real screen
+    assert page.run(FRAME + ".attrs['aria-label']") == "iPhone 13, reachable, with its home screen"
+
+
+def test_a_supplied_picture_of_the_model_replaces_the_drawing():
+    page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone", image={"stamp": 5, "screen": None})]))
+    assert page.run(FRAME + ".className") == "photo lit"
+    assert page.run("find(byId('devices'), 'img')[0].attrs.src") == f"/api/picture/{UDID}/body?v=5"
+    assert page.run("find(" + FRAME + ", 'div').length") == 1  # no screen laid over it without knowing where it is
+
+    placed = a_device(UDID, "Sam's iPhone", image={"stamp": 5, "screen": [6, 3, 88, 94]},
+                      screen={"stamp": 1, "wallpaper": True, "dock": [], "page": []})
+    page = Page(web.PAGE, a_state(devices=[placed]))
+    inset = "find(" + FRAME + ", 'div').filter(function (n) { return /^screen/.test(n.className); })[0]"
+    assert page.run(inset + ".style.cssText") == "left:6%;top:3%;width:88%;height:94%"
+    assert page.run("find(" + inset + ", 'img')[0].attrs.src") == f"/api/picture/{UDID}/wallpaper?v=1"

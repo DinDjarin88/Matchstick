@@ -246,8 +246,66 @@ _DETAIL_VALUES = {
     "imei": "InternationalMobileEquipmentIdentity",
     "activation": "ActivationState",
     "colour": "DeviceColor",
+    "enclosure": "DeviceEnclosureColor",
 }
 
+# The web page switches this on: it shows each device's home screen in its card. Everything else
+# (the command line, the window, a scheduled run) leaves the device's SpringBoard alone.
+CAPTURE_HOME_SCREEN = False
+HOME_SCREEN_TIMEOUT = 12.0
+
+
+async def capture_home_screen(lockdown: Any, udid: str) -> bool:
+    """Ask a trusted device for its wallpaper, dock and first page of apps, and keep them.
+
+    Only when `CAPTURE_HOME_SCREEN` is on and the last capture is old. Best effort throughout: a
+    device that refuses any part still gets the rest kept. True when something was saved.
+    """
+    from matchstick import homescreen
+
+    if not CAPTURE_HOME_SCREEN or not looks_like_udid(udid) or not homescreen.stale(udid):
+        return False
+    from pymobiledevice3.services.springboard import SpringBoardServicesService
+
+    dock: list[dict[str, Any]] = []
+    page: list[dict[str, Any]] = []
+    icons: dict[str, bytes] = {}
+    wallpaper: Optional[bytes] = None
+    finished = False
+
+    async def read() -> None:
+        nonlocal dock, page, wallpaper, finished
+        with contextlib.suppress(Exception):
+            async with SpringBoardServicesService(lockdown) as board:
+                dock, page = homescreen.parse_icon_state(await board.get_icon_state())
+        # The wallpaper on connections of its own: a device whose wallpaper has no stored image
+        # answers the plain request by dropping the connection.
+        for ask in (
+            lambda board: board.get_wallpaper_preview_image("homescreen"),
+            lambda board: board.get_wallpaper_pngdata(),
+        ):
+            if wallpaper:
+                break
+            with contextlib.suppress(Exception):
+                async with SpringBoardServicesService(lockdown) as board:
+                    wallpaper = await ask(board)
+        with contextlib.suppress(Exception):
+            async with SpringBoardServicesService(lockdown) as board:
+                for bundle in homescreen.wanted_icons(dock, page, udid):
+                    with contextlib.suppress(Exception):
+                        icons[bundle] = await board.get_icon_pngdata(bundle)
+        finished = True
+
+    # Short, because a scan is waiting. What did not fit is fetched by the next scan: icons already
+    # on disk are not asked for again.
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(read(), timeout=HOME_SCREEN_TIMEOUT)
+    if not (dock or page or wallpaper):
+        return False
+    with contextlib.suppress(Exception):
+        homescreen.save(udid, dock, page, wallpaper, icons, complete=finished)
+        return True
+    return False
 
 async def _read_extras(lockdown: Any, device: Device) -> None:
     """Battery and storage, which the device only tells a computer it trusts. Best effort, and quick."""
@@ -317,6 +375,7 @@ async def fill_details(device: Device) -> None:
         if device.paired:
             await asyncio.wait_for(_read_paired_flags(lockdown, device), timeout=DETAIL_TIMEOUT)
             _cache_pair_record(device.udid, lockdown.pair_record)
+            await capture_home_screen(lockdown, device.udid)
     except Exception as exc:
         device.error = describe_exception(exc)[0]
     finally:
@@ -365,6 +424,7 @@ async def _scan_mobdev2(timeout: float) -> list[Device]:
                         await asyncio.wait_for(lockdown.get_value("com.apple.mobile.backup", "WillEncrypt"), 5)
                     )
                 await _read_extras(lockdown, device)
+                await capture_home_screen(lockdown, device.udid)
                 found.append(device)
             finally:
                 with contextlib.suppress(Exception):
@@ -390,6 +450,7 @@ async def probe_address(udid: str, host: str, timeout: float = 8.0) -> Optional[
         )
         _fill_from_values(device, lockdown.all_values or {})
         await _read_extras(lockdown, device)
+        await capture_home_screen(lockdown, device.udid)
         return device
     finally:
         with contextlib.suppress(Exception):

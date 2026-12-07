@@ -32,7 +32,9 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
-from matchstick import __version__, backup_job, backups, device, known_devices, notify, schedule, settings, webauth
+from matchstick import (
+    __version__, backup_job, backups, device, homescreen, known_devices, notify, schedule, settings, webauth,
+)
 from matchstick.backup_job import BackupOutcome, BackupRequest
 from matchstick.models import NETWORK, Device
 
@@ -581,6 +583,37 @@ class WebApp:
             "move their folders over if the next backups should continue them."
         )
 
+    @staticmethod
+    def _body_image(udid: str, seen: Any, remembered: Any, info: Any) -> Optional[dict[str, Any]]:
+        """What the page needs to show a supplied picture of this model, or None to have it drawn."""
+        product = (seen.product_type if seen else "") or (remembered.product_type if remembered else "") or (
+            info.product_type if info else "")
+        details = {**(remembered.details if remembered else {}), **(seen.details if seen else {})}
+        found = homescreen.body_image(product, details.get("enclosure") or details.get("colour") or "")
+        return None if found is None else {"stamp": found["stamp"], "screen": found["screen"]}
+
+    def picture(self, udid: str, what: str) -> Optional[tuple[bytes, str]]:
+        """(bytes, content type) of a device's 'body' picture, its 'wallpaper' or one of its icons."""
+        udid = device.canonical_udid(udid)
+        if not device.looks_like_udid(udid):
+            return None
+        kind = "image/png"
+        if what == "body":
+            known = known_devices.load().get(udid)
+            seen = self.discovery.find(udid) if self.discovery is not None else None
+            product = (seen.product_type if seen else "") or (known.product_type if known else "")
+            details = {**(known.details if known else {}), **(seen.details if seen else {})}
+            found = homescreen.body_image(product, details.get("enclosure") or details.get("colour") or "")
+            path, kind = (found["path"], found["type"]) if found else (None, kind)
+        else:
+            path = homescreen.picture_file(udid, what)
+        if path is None:
+            return None
+        try:
+            return path.read_bytes(), kind
+        except OSError:
+            return None
+
     def state(self, viewer: Optional[webauth.Account] = None) -> dict[str, Any]:
         """What the page shows. ``viewer`` is the signed-in account; None means the login is off.
 
@@ -653,6 +686,8 @@ class WebApp:
                     # Read when the device was last reachable; battery and free space are as of then.
                     "details": {**(remembered.details if remembered else {}), **(seen.details if seen else {})},
                     "last_seen": remembered.last_seen if remembered else "",
+                    "screen": homescreen.load(udid) if device.looks_like_udid(udid) else None,
+                    "image": self._body_image(udid, seen, remembered, info),
                     "busy": busy,
                     "owner": book.owner_of(udid) if book is not None and everything else None,
                     "incomplete": udid in incomplete,
@@ -741,10 +776,9 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            for key, value in (extra or {}).items():
+            headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                       **(extra or {})}
+            for key, value in headers.items():
                 self.send_header(key, value)
             self.end_headers()
             if self.command != "HEAD":
@@ -911,6 +945,16 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
                 self._page(PAGE if allowed else LOGIN_PAGE)
             elif not allowed:
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first.", "login": True})
+            elif path.startswith("/api/picture/"):
+                # /api/picture/<udid>/body | wallpaper | <icon name>: only for who may see the device.
+                parts = path.split("/")
+                found = None
+                if len(parts) == 5 and (viewer is None or viewer.may_use(device.canonical_udid(parts[3]))):
+                    found = app.picture(parts[3], parts[4])
+                if found is None:
+                    self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+                else:
+                    self._send(HTTPStatus.OK, found[0], found[1], {"Cache-Control": "private, max-age=86400"})
             elif path == "/api/state":
                 try:
                     self._json(HTTPStatus.OK, app.state(viewer))
@@ -1025,6 +1069,7 @@ def serve(
 ) -> None:
     """Run the web page until interrupted. Blocks. ``host`` may be several addresses."""
     app = app or WebApp()
+    device.CAPTURE_HOME_SCREEN = True  # the page shows each device's home screen in its card
     hosts = [host] if isinstance(host, str) else list(host)
     servers: list[Server] = []
     try:
@@ -1104,19 +1149,39 @@ button:disabled { opacity:.45; cursor:default; }
 .stat span { font-size:12px; color:var(--muted); }
 .device { display:flex; gap:16px; align-items:flex-start; }
 .shot { flex:0 0 auto; text-align:center; font-size:12px; }
-.pic { display:block; height:150px; width:auto; margin:0 auto 6px; opacity:.45; }
-.pic.lit { opacity:1; }
-.pic .body { fill:#23262d; stroke:#8a8f99; stroke-width:1.5; }
-.pic .screen { fill:#3a3f4a; }
-.pic.lit .screen { fill:var(--accent); }
-.pic .detail { fill:#555b66; }
-.pic .level { fill:#fff; font:600 22px -apple-system, "Segoe UI", Roboto, sans-serif; }
+.phone { position:relative; width:112px; aspect-ratio:9 / 19.2; margin:0 auto 6px; padding:5px; border-radius:24px;
+  background:var(--case, #23262d); box-shadow:inset 0 0 0 1.5px rgba(140,145,155,.9), 0 2px 8px rgba(0,0,0,.25); opacity:.5; }
+.phone.lit, .photo.lit { opacity:1; }
+.phone.button { padding:24px 5px; border-radius:18px; }
+.phone.button::after { content:""; position:absolute; left:50%; bottom:5px; width:14px; height:14px; margin-left:-7px; border-radius:50%;
+  box-shadow:inset 0 0 0 1.5px rgba(140,145,155,.9); }
+.phone.tablet { width:160px; aspect-ratio:3 / 4; padding:8px; border-radius:14px; }
+.screen { position:relative; width:100%; height:100%; overflow:hidden; border-radius:19px; background:#3a3f4a; }
+.lit .screen { background:var(--accent); }
+.button .screen { border-radius:3px; }
+.tablet .screen { border-radius:7px; }
+.cut { position:absolute; left:50%; top:10px; width:30px; height:9px; margin-left:-15px; border-radius:5px; background:#000; }
+.notch .cut { top:5px; width:46px; margin-left:-23px; border-radius:0 0 7px 7px; }
+.wall { position:absolute; left:0; top:0; width:100%; height:100%; object-fit:cover; }
+.apps { position:absolute; left:9%; right:9%; top:13%; display:grid; grid-template-columns:repeat(4, 1fr); gap:7%; }
+.tablet .apps { grid-template-columns:repeat(6, 1fr); top:8%; }
+.dock { position:absolute; left:5%; right:5%; bottom:3%; display:grid; grid-template-columns:repeat(4, 1fr); gap:7%; padding:5%;
+  border-radius:14px; background:rgba(255,255,255,.28); }
+.tablet .dock { grid-template-columns:repeat(8, 1fr); left:14%; right:14%; padding:2.5%; }
+.app { display:block; width:100%; aspect-ratio:1; border-radius:23%; }
+.app.blank, .app.widget { background:rgba(255,255,255,.4); }
+.app.widget { aspect-ratio:auto; }
+.app.w2 { grid-column:span 2; } .app.w4 { grid-column:span 4; } .app.h2 { grid-row:span 2; } .app.h4 { grid-row:span 4; }
+.level { position:absolute; left:0; right:0; top:42%; text-align:center; color:#fff; font-weight:600; font-size:22px; }
+.photo { position:relative; width:130px; margin:0 auto 6px; opacity:.5; }
+.body-photo { display:block; width:100%; height:auto; }
+.photo .screen { position:absolute; border-radius:9%/4.5%; }
 .about { flex:1 1 auto; min-width:0; }
 .facts { display:grid; grid-template-columns:repeat(auto-fill, minmax(140px, 1fr)); gap:8px 14px; margin-top:10px; }
 .fact span { display:block; font-size:12px; color:var(--muted); }
 .fact b { font-weight:500; font-size:14px; overflow-wrap:anywhere; }
 .fact.wide { grid-column:1 / -1; }
-@media (max-width:480px) { .device { flex-direction:column; align-items:stretch; } .pic { height:120px; } }
+@media (max-width:480px) { .device { flex-direction:column; align-items:stretch; } }
 .toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:var(--ink); color:var(--bg); padding:10px 16px; border-radius:10px; font-size:14px; opacity:0; transition:opacity .3s; pointer-events:none; max-width:90vw; }
 .toast.show { opacity:.95; }
 .offline { color:var(--bad); font-size:13px; }
@@ -1176,14 +1241,9 @@ function el(tag, attrs, ...kids) {
   for (const kid of kids) if (kid !== null && kid !== undefined) n.append(kid);
   return n;
 }
-function svg(tag, attrs, ...kids) {
-  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  for (const [k, v] of Object.entries(attrs || {})) if (v !== null && v !== undefined) n.setAttribute(k, v);
-  for (const kid of kids) if (kid) n.append(kid);
-  return n;
-}
-// A drawing of the device, not a photograph: its shape follows the model (tablet, home button,
-// notch or island), and it is lit while the device can be reached.
+// The picture of a device. Its body is drawn here to the model's shape (tablet, home button,
+// notch or island), unless the server has a picture of that model. Its screen shows the device's
+// own home screen as it was when last reachable: wallpaper, dock and the first page of apps.
 function shapeOf(product) {
   const m = /^(iPhone|iPad|iPod)(\d+),(\d+)$/.exec(product || '');
   if (!m) return 'island';
@@ -1194,23 +1254,45 @@ function shapeOf(product) {
   if ((major === 12 && minor === 8) || (major === 14 && minor === 6)) return 'button';
   return major <= 14 ? 'notch' : 'island';
 }
-function picture(d) {
-  const shape = shapeOf(d.product_type), lit = d.visible;
-  const tablet = shape === 'tablet', w = tablet ? 150 : 100, h = 200, pad = shape === 'button' ? 26 : 7;
-  const side = tablet ? 9 : 6;
-  const art = svg('svg', { viewBox: '0 0 ' + w + ' ' + h, class: 'pic' + (lit ? ' lit' : ''), role: 'img', 'aria-label': d.model + (lit ? ', reachable' : ', not reachable now') },
-    svg('rect', { x: 1, y: 1, width: w - 2, height: h - 2, rx: tablet ? 12 : 20, class: 'body' }),
-    svg('rect', { x: side, y: pad, width: w - 2 * side, height: h - 2 * pad, rx: shape === 'button' ? 3 : (tablet ? 6 : 15), class: 'screen' }));
-  if (shape === 'button') art.append(svg('circle', { cx: w / 2, cy: h - 13, r: 8, class: 'detail' }), svg('rect', { x: w / 2 - 12, y: 12, width: 24, height: 3, rx: 1.5, class: 'detail' }));
-  if (shape === 'notch') art.append(svg('rect', { x: w / 2 - 22, y: pad - 1, width: 44, height: 11, rx: 5, class: 'body' }));
-  if (shape === 'island') art.append(svg('rect', { x: w / 2 - 15, y: pad + 6, width: 30, height: 9, rx: 4.5, class: 'body' }));
-  const level = Number(d.details.battery);
-  if (lit && d.details.battery !== undefined && level >= 0) {
-    const label = svg('text', { x: w / 2, y: h / 2 + 8, 'text-anchor': 'middle', class: 'level' });
-    label.textContent = level + '%';
-    art.append(label);
+function screenOf(d) {
+  const s = d.screen, at = '/api/picture/' + encodeURIComponent(d.udid) + '/';
+  const box = el('div', { class: 'screen' + (s && s.wallpaper ? ' has-wall' : '') });
+  if (s && s.wallpaper) box.append(el('img', { class: 'wall', src: at + 'wallpaper?v=' + s.stamp, alt: '' }));
+  const tile = (i) => i.kind === 'app' && i.icon
+    ? el('img', { class: 'app', src: at + i.icon, alt: i.name, title: i.name, loading: 'lazy' })
+    : el('span', { class: i.kind === 'widget' ? 'app widget w' + i.w + ' h' + i.h : 'app blank', title: i.name || null });
+  if (s && (s.page.length || s.dock.length)) {
+    const apps = el('div', { class: 'apps' }), dock = el('div', { class: 'dock' });
+    for (const i of s.page) apps.append(tile(i));
+    for (const i of s.dock) dock.append(tile(i));
+    box.append(apps);
+    if (s.dock.length) box.append(dock);
+  } else if (!s && d.visible && d.details.battery !== undefined) {
+    box.append(el('div', { class: 'level', text: d.details.battery + '%' }));
   }
-  return art;
+  return box;
+}
+function picture(d) {
+  const label = d.model + (d.visible ? ', reachable' : ', not reachable now') + (d.screen ? ', with its home screen' : '');
+  const lit = d.visible ? ' lit' : '';
+  if (d.image) {
+    const photo = el('div', { class: 'photo' + lit, role: 'img', 'aria-label': label },
+      el('img', { class: 'body-photo', src: '/api/picture/' + encodeURIComponent(d.udid) + '/body?v=' + d.image.stamp, alt: '' }));
+    const r = d.image.screen;
+    if (r) {
+      const inset = screenOf(d);
+      inset.style.cssText = 'left:' + r[0] + '%;top:' + r[1] + '%;width:' + r[2] + '%;height:' + r[3] + '%';
+      photo.append(inset);
+    }
+    return photo;
+  }
+  const shape = shapeOf(d.product_type);
+  const frame = el('div', { class: 'phone ' + shape + lit, role: 'img', 'aria-label': label }, screenOf(d));
+  if (shape === 'notch' || shape === 'island') frame.append(el('span', { class: 'cut' }));
+  // Older devices report the colour of their case as a hex value; newer ones a code only they understand.
+  const hex = /^#[0-9a-fA-F]{6}$/.exec(d.details.enclosure || '') || /^#[0-9a-fA-F]{6}$/.exec(d.details.colour || '');
+  if (hex) frame.style.cssText = '--case:' + hex[0];
+  return frame;
 }
 function facts(d) {
   const x = d.details, b = d.backup, out = [];
