@@ -11,12 +11,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from phosphor_linux import known_devices, schedule, systemd
-from phosphor_linux.gui import widgets as w
-from phosphor_linux.models import model_name
+from matchstick import known_devices, schedule, systemd
+from matchstick.gui import widgets as w
+from matchstick.models import model_name
 
 if TYPE_CHECKING:
-    from phosphor_linux.gui.main_window import MainWindow
+    from matchstick.gui.main_window import MainWindow
 
 PASSCODE_NOTE = (
     "iOS asks for the device passcode before each backup to a computer starts (since iOS 16.1), so "

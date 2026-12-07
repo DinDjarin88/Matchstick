@@ -7,13 +7,13 @@ import copy
 import sys
 from typing import Callable, Optional
 
-from phosphor_linux import backup_job, device
-from phosphor_linux.backup_job import BackupRequest
-from phosphor_linux.models import NETWORK, USB, Device
+from matchstick import backup_job, device
+from matchstick.backup_job import BackupRequest
+from matchstick.models import NETWORK, USB, Device
 
 
 class Backend:
-    """The real thing: pymobiledevice3 through `phosphor_linux.device`."""
+    """The real thing: pymobiledevice3 through `matchstick.device`."""
 
     demo = False
 
@@ -140,7 +140,7 @@ class DemoBackend(Backend):
     def backup_command(self, request: BackupRequest) -> list[str]:
         target = self._find(request.udid)
         return [
-            sys.executable, "-m", "phosphor_linux.gui.demo_worker", request.udid,
+            sys.executable, "-m", "matchstick.gui.demo_worker", request.udid,
             "--root", str(request.root), "--mode", request.mode, "--route", request.route,
             "--name", target.name if target else "Demo device",
             "--product", target.product_type if target else "iPhone17,3",

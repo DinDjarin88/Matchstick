@@ -2,7 +2,7 @@
 
 Upstream Phosphor stays alive in the background on macOS (a timer plus
 NSBackgroundActivityScheduler). The Linux equivalent is a user-level systemd timer that runs
-``phosphor-linux schedule tick`` every five minutes. No root is needed.
+``matchstick schedule tick`` every five minutes. No root is needed.
 """
 
 from __future__ import annotations
@@ -15,12 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from phosphor_linux import paths
-from phosphor_linux.schedule import TICK_MINUTES
+from matchstick import paths
+from matchstick.schedule import TICK_MINUTES
 
-SERVICE_NAME = "phosphor-backup.service"
-TIMER_NAME = "phosphor-backup.timer"
-WEB_SERVICE_NAME = "phosphor-web.service"
+SERVICE_NAME = "matchstick-backup.service"
+TIMER_NAME = "matchstick-backup.timer"
+WEB_SERVICE_NAME = "matchstick-web.service"
 
 
 @dataclass
@@ -44,15 +44,15 @@ def _quote(argument: str) -> str:
 
 
 def tick_command() -> list[str]:
-    # The interpreter that has phosphor_linux importable right now: correct for pipx, venv and
-    # system installs alike, where a bare "phosphor-linux" might not be on systemd's PATH.
-    return [sys.executable, "-m", "phosphor_linux", "schedule", "tick"]
+    # The interpreter that has matchstick importable right now: correct for pipx, venv and
+    # system installs alike, where a bare "matchstick" might not be on systemd's PATH.
+    return [sys.executable, "-m", "matchstick", "schedule", "tick"]
 
 
 def service_unit() -> str:
     command = " ".join(_quote(part) for part in tick_command())
     return f"""[Unit]
-Description=Phosphor: run due iPhone/iPad backups
+Description=Matchstick: run due iPhone/iPad backups
 Documentation=https://github.com/momenbasel/Phosphor
 
 [Service]
@@ -71,7 +71,7 @@ Environment=PYTHONUNBUFFERED=1
 
 def timer_unit() -> str:
     return f"""[Unit]
-Description=Phosphor: check for due iPhone/iPad backups every {TICK_MINUTES} minutes
+Description=Matchstick: check for due iPhone/iPad backups every {TICK_MINUTES} minutes
 
 [Timer]
 OnCalendar=*:0/{TICK_MINUTES}
@@ -125,8 +125,8 @@ def status() -> TimerStatus:
     if not available():
         return TimerStatus(
             available=False, installed=installed,
-            detail="No systemd user session was found, so backups are only checked while Phosphor is open. "
-            "Without systemd, have cron run 'phosphor-linux schedule tick' every five minutes instead.",
+            detail="No systemd user session was found, so backups are only checked while Matchstick is open. "
+            "Without systemd, have cron run 'matchstick schedule tick' every five minutes instead.",
         )
     try:
         enabled = _systemctl("is-enabled", TIMER_NAME).stdout.strip() == "enabled"
@@ -191,13 +191,13 @@ def linger_command() -> str:
 
 def web_command(arguments: list[str]) -> list[str]:
     """The ``web serve`` command line the service runs; ``arguments`` are its options."""
-    return [sys.executable, "-m", "phosphor_linux", "web", "serve", *arguments]
+    return [sys.executable, "-m", "matchstick", "web", "serve", *arguments]
 
 
 def web_service_unit(arguments: list[str]) -> str:
     command = " ".join(_quote(part) for part in web_command(arguments))
     return f"""[Unit]
-Description=Phosphor: web page for starting and following iPhone/iPad backups
+Description=Matchstick: web page for starting and following iPhone/iPad backups
 Documentation=https://github.com/momenbasel/Phosphor
 # Keep retrying: with --tailscale the address is only there once Tailscale is up.
 StartLimitIntervalSec=0
@@ -225,7 +225,7 @@ def web_status() -> TimerStatus:
     if not available():
         return TimerStatus(
             available=False, installed=installed,
-            detail="No systemd user session was found. Run 'phosphor-linux web serve' in a terminal "
+            detail="No systemd user session was found. Run 'matchstick web serve' in a terminal "
             "(for example inside tmux or screen) instead.",
         )
     try:

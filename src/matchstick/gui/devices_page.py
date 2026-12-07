@@ -11,14 +11,14 @@ from PySide6.QtWidgets import (
     QMenu, QMessageBox, QProgressBar, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
-from phosphor_linux import backup_job, backups, device, schedule
-from phosphor_linux.gui import widgets as w
-from phosphor_linux.gui.controller import Activity
-from phosphor_linux.gui.events import Callbacks
-from phosphor_linux.models import Device
+from matchstick import backup_job, backups, device, schedule
+from matchstick.gui import widgets as w
+from matchstick.gui.controller import Activity
+from matchstick.gui.events import Callbacks
+from matchstick.models import Device
 
 if TYPE_CHECKING:
-    from phosphor_linux.gui.main_window import MainWindow
+    from matchstick.gui.main_window import MainWindow
 
 TRUST_HINT = (
     "This computer is not trusted by the device yet. Unlock the device and tap Trust when it asks. "

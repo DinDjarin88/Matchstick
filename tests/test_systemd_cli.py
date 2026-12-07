@@ -6,8 +6,8 @@ import sys
 
 import pytest
 
-from phosphor_linux import cli, device, schedule, settings, systemd
-from phosphor_linux.models import NETWORK, Device
+from matchstick import cli, device, schedule, settings, systemd
+from matchstick.models import NETWORK, Device
 
 from conftest import OTHER, UDID
 
@@ -21,7 +21,7 @@ def test_service_unit_survives_long_backups_and_awkward_paths(monkeypatch):
     # A oneshot's default 90 s start limit would kill any real backup.
     assert "Type=oneshot" in unit and "TimeoutStartSec=infinity" in unit
     line = next(l for l in unit.splitlines() if l.startswith("ExecStart="))
-    assert line == 'ExecStart="/home/sam/My Apps/100%% \\"real\\"/python$$" "-m" "phosphor_linux" "schedule" "tick"'
+    assert line == 'ExecStart="/home/sam/My Apps/100%% \\"real\\"/python$$" "-m" "matchstick" "schedule" "tick"'
 
 
 def test_timer_unit_catches_up_after_sleep():
@@ -85,7 +85,7 @@ def test_sync_installs_when_a_schedule_is_on_and_removes_when_none_is(systemctl)
 def test_without_systemd_nothing_is_installed_and_the_status_says_why(monkeypatch):
     monkeypatch.setattr(systemd, "available", lambda: False)
     status = systemd.sync(True)
-    assert not status.available and not status.running and "while Phosphor is open" in status.detail
+    assert not status.available and not status.running and "while Matchstick is open" in status.detail
     assert not any(path.exists() for path in systemd.unit_paths())
 
 
@@ -174,7 +174,7 @@ def test_settings_round_trip(capsys, sandbox):
 
 def test_backup_json_mode_prints_only_json_and_sets_the_exit_code(root):
     result = subprocess.run(
-        [sys.executable, "-m", "phosphor_linux", "backup", UDID, "--wifi", "--backup-dir", str(root), "--json"],
+        [sys.executable, "-m", "matchstick", "backup", UDID, "--wifi", "--backup-dir", str(root), "--json"],
         capture_output=True, text=True, timeout=60,
     )
     lines = [json.loads(line) for line in result.stdout.splitlines()]
@@ -188,7 +188,7 @@ def test_device_errors_become_messages_not_tracebacks(capsys, monkeypatch):
 
     monkeypatch.setattr(device, "discover", explode)
     assert cli.main(["pair"]) == 2
-    assert capsys.readouterr().err.strip() == "phosphor-linux: The device is not connected by USB."
+    assert capsys.readouterr().err.strip() == "matchstick: The device is not connected by USB."
 
 
 # -- more command-line paths ---------------------------------------------------------
@@ -251,8 +251,8 @@ def test_wifi_switch_and_encryption_status(capsys, monkeypatch, one_device):
 
 
 def test_schedule_run_tick_log_and_timer(capsys, monkeypatch, no_timer, one_device):
-    from phosphor_linux import backup_job
-    from phosphor_linux.backup_job import BackupOutcome
+    from matchstick import backup_job
+    from matchstick.backup_job import BackupOutcome
 
     async def fake_spawn(request, on_event=None):
         return BackupOutcome(ok=True, title="Backup Complete", message="Backup complete", udid=request.udid)
@@ -275,7 +275,7 @@ def test_export_and_import_from_the_command_line(capsys, root, make_backup, sand
     make_backup(payload_bytes=2048)
     assert cli.main(["backups", "--backup-dir", str(root), "export", UDID, str(sandbox / "out")]) == 0
     archive = capsys.readouterr().out.strip()
-    assert archive.endswith(".phosphor")
+    assert archive.endswith(".matchstick")
     other = sandbox / "Other"
     assert cli.main(["backups", "--backup-dir", str(other), "import", archive]) == 0
     assert (other / UDID / "Info.plist").exists()
@@ -284,7 +284,7 @@ def test_export_and_import_from_the_command_line(capsys, root, make_backup, sand
 
 
 def test_doctor_reports_and_fails_only_on_failures(capsys, monkeypatch):
-    from phosphor_linux import doctor
+    from matchstick import doctor
 
     async def checks():
         return [doctor.Check("A", doctor.OK, "fine"), doctor.Check("B", doctor.WARN, "hmm", "do x")]
@@ -314,10 +314,10 @@ def test_real_doctor_runs_without_a_device_or_systemd(capsys, monkeypatch, no_ti
 
 def test_notification_command_gets_the_event_in_its_environment(sandbox):
     from conftest import REAL_NOTIFY_SEND
-    from phosphor_linux import notify
+    from matchstick import notify
 
     log = sandbox / "hook.log"
-    command = f'printf "%s|%s|%s|%s\\n" "$PHOSPHOR_EVENT" "$PHOSPHOR_DEVICE" "$PHOSPHOR_TITLE" "$PHOSPHOR_UDID" >> "{log}"'
+    command = f'printf "%s|%s|%s|%s\\n" "$MATCHSTICK_EVENT" "$MATCHSTICK_DEVICE" "$MATCHSTICK_TITLE" "$MATCHSTICK_UDID" >> "{log}"'
     settings.save(settings.Settings(notifications=False, notify_command=command))
     assert REAL_NOTIFY_SEND("Backing up Sam's iPhone", "Enter the passcode", event=notify.STARTED, device="Sam's iPhone", udid=UDID)
     assert log.read_text() == f"started|Sam's iPhone|Backing up Sam's iPhone|{UDID}\n"
@@ -330,7 +330,7 @@ def test_notification_command_gets_the_event_in_its_environment(sandbox):
 
 def test_notification_command_failures_are_reported_not_raised(sandbox):
     from conftest import REAL_NOTIFY_SEND
-    from phosphor_linux import notify
+    from matchstick import notify
 
     assert notify.run_hook("exit 3", "test", "t") == (False, "exit code 3")
     worked, problem = notify.run_hook("echo nope >&2; false", "test", "t")
@@ -344,8 +344,8 @@ def test_notification_command_failures_are_reported_not_raised(sandbox):
 def test_scheduled_runs_announce_start_and_result(monkeypatch, no_timer, one_device):
     import asyncio
 
-    from phosphor_linux import notify
-    from phosphor_linux.backup_job import BackupOutcome
+    from matchstick import notify
+    from matchstick.backup_job import BackupOutcome
 
     sent: list[tuple[str, str]] = []
     monkeypatch.setattr(notify, "send", lambda title, body="", urgent=False, event="", device="", udid="": sent.append((event, device)) or True)
@@ -369,7 +369,7 @@ def test_scheduled_runs_announce_start_and_result(monkeypatch, no_timer, one_dev
 
 def test_settings_notify_command_and_test_notification(capsys, sandbox):
     log = sandbox / "n.log"
-    assert cli.main(["settings", "--notify-command", f'echo "$PHOSPHOR_EVENT" >> "{log}"', "--test-notification"]) == 0
+    assert cli.main(["settings", "--notify-command", f'echo "$MATCHSTICK_EVENT" >> "{log}"', "--test-notification"]) == 0
     assert "Notify command: ran fine." in capsys.readouterr().out and log.read_text() == "test\n"
     assert cli.main(["settings", "--notify-command", "exit 9", "--test-notification"]) == 1
     assert "Notify command failed: exit code 9" in capsys.readouterr().out
@@ -435,7 +435,7 @@ def test_address_command(capsys, monkeypatch, records):
     async def probe(udid, host, timeout=8.0):
         return Device(udid=udid, connection=NETWORK, name="Sam's iPhone", paired=True) if host == "10.0.5.20" else None
 
-    from phosphor_linux import known_devices as known_devices_module
+    from matchstick import known_devices as known_devices_module
 
     monkeypatch.setattr(device, "has_pair_record", has_record)
     monkeypatch.setattr(device, "probe_address", probe)
@@ -481,7 +481,7 @@ def test_pair_wireless_from_the_command_line(capsys, monkeypatch):
 def test_doctor_on_a_server_points_at_the_notify_command(monkeypatch, no_timer, sandbox):
     import asyncio
 
-    from phosphor_linux import doctor
+    from matchstick import doctor
 
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)

@@ -1,4 +1,4 @@
-from phosphor_linux.cli import main
+from matchstick.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -8,7 +8,7 @@ import os
 import shutil
 from dataclasses import dataclass
 
-from phosphor_linux import backups, device, schedule, settings, systemd
+from matchstick import backups, device, schedule, settings, systemd
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 
@@ -29,13 +29,13 @@ def _backend() -> Check:
     if version is None:
         return Check(
             "pymobiledevice3", FAIL, "Not installed. It is the library that talks to iPhones and iPads.",
-            "pipx inject phosphor-linux pymobiledevice3   (or: pip install pymobiledevice3)",
+            "pipx inject matchstick pymobiledevice3   (or: pip install pymobiledevice3)",
         )
     major = version.split(".")[0]
     if major.isdigit() and int(major) < 11:
         return Check(
             "pymobiledevice3", WARN, f"Version {version} is older than this app was written for (11+).",
-            "pipx upgrade --include-injected phosphor-linux   (or: pip install -U pymobiledevice3)",
+            "pipx upgrade --include-injected matchstick   (or: pip install -U pymobiledevice3)",
         )
     return Check("pymobiledevice3", OK, f"Version {version}")
 
@@ -50,8 +50,8 @@ async def _usbmuxd() -> Check:
             "usbmuxd (USB)", WARN,
             "Not running. That is normal while no device is plugged in: on most systems it starts when "
             "one is connected. It is only needed for the cable. A computer that never sees the cable, "
-            "such as a server, can do without it: bring trust over with 'phosphor-linux trust import', "
-            f"or on iOS 27+ use 'phosphor-linux pair --wireless'. ({type(exc).__name__})",
+            "such as a server, can do without it: bring trust over with 'matchstick trust import', "
+            f"or on iOS 27+ use 'matchstick pair --wireless'. ({type(exc).__name__})",
             "If you do want USB here and plugging a device in does not start it, install the 'usbmuxd' "
             "package, or start it by hand: sudo systemctl start usbmuxd",
         )
@@ -97,9 +97,9 @@ def _pair_records() -> Check:
         return Check(name, OK, detail)
     return Check(
         name, WARN, "None yet. A device is recognised over Wi-Fi by a record made when it was first trusted.",
-        "With a cable here: 'phosphor-linux pair' then 'phosphor-linux wifi on'. No cable here: "
-        "'phosphor-linux trust import <UDID>.plist' with the record from a computer that already trusts "
-        "the device, or on iOS 27+ 'phosphor-linux pair --wireless'.",
+        "With a cable here: 'matchstick pair' then 'matchstick wifi on'. No cable here: "
+        "'matchstick trust import <UDID>.plist' with the record from a computer that already trusts "
+        "the device, or on iOS 27+ 'matchstick pair --wireless'.",
     )
 
 
@@ -133,7 +133,7 @@ def _timer() -> Check:
     if not status.running:
         return Check(
             name, FAIL, "A schedule is enabled but the background timer is not running." + (f" {status.detail}" if status.detail else ""),
-            "phosphor-linux schedule timer install",
+            "matchstick schedule timer install",
         )
     if status.linger is False:
         return Check(
@@ -162,8 +162,8 @@ def _notifications() -> Check:
         name, WARN,
         f"{why}, so nothing tells you when a scheduled backup starts. iOS waits for the device passcode "
         "before a backup begins, so you would have to notice the prompt on the device by yourself.",
-        "Have a command run instead, for example a push to your phone: phosphor-linux settings "
-        "--notify-command 'curl -s -d \"$PHOSPHOR_TITLE: $PHOSPHOR_MESSAGE\" https://ntfy.sh/<your-topic>'",
+        "Have a command run instead, for example a push to your phone: matchstick settings "
+        "--notify-command 'curl -s -d \"$MATCHSTICK_TITLE: $MATCHSTICK_MESSAGE\" https://ntfy.sh/<your-topic>'",
     )
 
 

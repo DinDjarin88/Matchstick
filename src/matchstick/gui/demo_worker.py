@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from phosphor_linux import backup_job, backups
+from matchstick import backup_job, backups
 
 
 def write_placeholder_backup(
@@ -62,7 +62,7 @@ def main() -> int:
     emit({"event": "connected", "route": "USB" if over == "USB" else "Network", "full": full})
     emit({"event": "status", "text": f"Backing up over {over} ({'full' if full else 'incremental'})…"})
     steps = 60 if full else 25
-    pause = float(os.environ.get("PHOSPHOR_DEMO_STEP_SECONDS", "0.12"))
+    pause = float(os.environ.get("MATCHSTICK_DEMO_STEP_SECONDS", "0.12"))
     (root / args.udid).mkdir(parents=True, exist_ok=True)  # as a real run does before any data arrives
     for step in range(steps + 1):
         emit({"event": "progress", "percent": round(step * 100 / steps, 1)})

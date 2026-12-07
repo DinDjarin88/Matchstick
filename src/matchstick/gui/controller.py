@@ -9,12 +9,12 @@ from typing import Optional
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer
 
-from phosphor_linux import backup_job, device, known_devices, queueing
-from phosphor_linux.backup_job import BackupOutcome, BackupRequest
-from phosphor_linux.gui.backend import Backend
-from phosphor_linux.gui.bridge import AsyncBridge
-from phosphor_linux.gui.events import Callbacks
-from phosphor_linux.models import Device
+from matchstick import backup_job, device, known_devices, queueing
+from matchstick.backup_job import BackupOutcome, BackupRequest
+from matchstick.gui.backend import Backend
+from matchstick.gui.bridge import AsyncBridge
+from matchstick.gui.events import Callbacks
+from matchstick.models import Device
 
 POLL_MS = 4000
 WIFI_SCAN_INTERVAL = 30.0

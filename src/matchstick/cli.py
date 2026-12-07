@@ -14,10 +14,10 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from phosphor_linux import (
+from matchstick import (
     __version__, backup_job, backups, device, doctor, known_devices, notify, schedule, settings, systemd, web, webauth,
 )
-from phosphor_linux.backup_job import BackupRequest
+from matchstick.backup_job import BackupRequest
 
 
 class CliError(Exception):
@@ -75,7 +75,7 @@ async def _resolve_udid(query: Optional[str], live: bool = True, include_wifi: b
     if not live:
         if query:
             return query, known.get(query, "")
-        raise CliError("Say which device: give its UDID or name (see: phosphor-linux devices).")
+        raise CliError("Say which device: give its UDID or name (see: matchstick devices).")
 
     discovery = await device.discover(include_wifi=include_wifi)
     visible = {d.udid: d.display_name for d in discovery.devices}
@@ -119,11 +119,11 @@ async def cmd_devices(args: argparse.Namespace) -> int:
     if discovery.wifi_error:
         print(f"Wi-Fi: {discovery.wifi_error}", file=sys.stderr)
     if not discovery.devices:
-        print("No devices found. Plug one in, or enable Wi-Fi backups on a trusted device (phosphor-linux wifi on).")
+        print("No devices found. Plug one in, or enable Wi-Fi backups on a trusted device (matchstick wifi on).")
         return 0
     for d in discovery.devices:
         routes = " + ".join("Wi-Fi" if t == "Network" else t for t in d.transports) or d.connection
-        trust = "trusted" if d.paired else "NOT TRUSTED (run: phosphor-linux pair)"
+        trust = "trusted" if d.paired else "NOT TRUSTED (run: matchstick pair)"
         if d.via == device.VIA_REMOTEPAIRING and not d.on_usb:
             trust = "paired without a cable"
         switch = {True: "on", False: "off", None: "unknown"}
@@ -147,7 +147,7 @@ async def cmd_pair(args: argparse.Namespace) -> int:
 
 
 async def _pair_wireless(args: argparse.Namespace) -> int:
-    host = args.name or socket.gethostname() or "Phosphor"
+    host = args.name or socket.gethostname() or "Matchstick"
     print("Pairing without a cable. This is experimental and needs iOS or iPadOS 27 or later.\n")
     print("On the device:")
     print("  1. Turn on Developer Mode: Settings > Privacy & Security > Developer Mode (the device restarts).")
@@ -174,7 +174,7 @@ async def _pair_wireless(args: argparse.Namespace) -> int:
     print(f"UDID: {paired.udid}")
     if paired.error:
         print(f"Note: {paired.error}")
-    print("Next: phosphor-linux backup --wifi   (the first backup is a full one and can take a long time)")
+    print("Next: matchstick backup --wifi   (the first backup is a full one and can take a long time)")
     return 0
 
 
@@ -195,9 +195,9 @@ async def cmd_trust(args: argparse.Namespace) -> int:
             return 0
         if not entries:
             print("This computer does not hold trust for any device yet.")
-            print("  With a cable here:        phosphor-linux pair, then phosphor-linux wifi on")
-            print("  From another computer:    phosphor-linux trust import <UDID>.plist")
-            print("  No cable (iOS 27+):       phosphor-linux pair --wireless")
+            print("  With a cable here:        matchstick pair, then matchstick wifi on")
+            print("  From another computer:    matchstick trust import <UDID>.plist")
+            print("  No cable (iOS 27+):       matchstick pair --wireless")
             return 0
         kinds = {device.VIA_MOBDEV2: "pair record (Trust prompt)", device.VIA_REMOTEPAIRING: "paired without a cable"}
         for entry in entries:
@@ -221,14 +221,14 @@ async def cmd_trust(args: argparse.Namespace) -> int:
         print(f"Pair record for {name or udid} written to {target}")
         print("Whoever has this file can reach the device as this computer can: move it over a secure")
         print("channel (scp) and delete stray copies. On the other computer:")
-        print(f"  phosphor-linux trust import {target.name}")
+        print(f"  matchstick trust import {target.name}")
         if not args.no_wifi_check:
             try:
                 await device.set_wifi_connections(udid, True)
                 print("Wi-Fi backups are switched on for the device, so it will answer without the cable.")
             except device.DeviceError as exc:
                 print(f"Wi-Fi backups could not be switched on now ({exc.message})")
-                print("Plug the device in here and run: phosphor-linux wifi on")
+                print("Plug the device in here and run: matchstick wifi on")
         return 0
 
     if action == "import":
@@ -245,7 +245,7 @@ async def cmd_trust(args: argparse.Namespace) -> int:
             print(f"Note: {imported.error}")
             return 0
         print(f"The device answered over Wi-Fi ({imported.model}, iOS {imported.ios_version or '?'}).")
-        print("Next: phosphor-linux backup --wifi")
+        print("Next: matchstick backup --wifi")
         return 0
 
     if action == "forget":
@@ -293,7 +293,7 @@ async def cmd_address(args: argparse.Namespace) -> int:
             print("It did not answer just now. Check the address, and that the device is awake and has")
             print("Wi-Fi backups switched on. Give it a DHCP reservation on your router so the address stays put.")
     else:
-        print("Note: this computer holds no pair record for that device yet (phosphor-linux trust import).")
+        print("Note: this computer holds no pair record for that device yet (matchstick trust import).")
     return 0
 
 
@@ -450,7 +450,7 @@ def cmd_backups(args: argparse.Namespace) -> int:
             print(f"    last backup: {_when(b.last_backup_date)}{size}, {flags}")
             print(f"    id: {b.id}")
         for path in incomplete:
-            print(f"INCOMPLETE  {path}  (clear with: phosphor-linux backups clean {path.name})")
+            print(f"INCOMPLETE  {path}  (clear with: matchstick backups clean {path.name})")
         return 0
 
     if action == "delete":
@@ -527,7 +527,7 @@ async def cmd_schedule(args: argparse.Namespace) -> int:
             _print_json([i.__dict__ for i in items])
             return 0
         if not items:
-            print("No schedules. Create one with: phosphor-linux schedule set [DEVICE] --daily --at 21:30")
+            print("No schedules. Create one with: matchstick schedule set [DEVICE] --daily --at 21:30")
         for item in items:
             _print_schedule(item)
         _print_timer(systemd.status())
@@ -556,7 +556,7 @@ async def cmd_schedule(args: argparse.Namespace) -> int:
     if action in ("enable", "disable", "remove", "run"):
         udid, _name = await _resolve_udid(args.device, live=False)
         if schedule.get(udid) is None:
-            raise CliError("There is no schedule for that device (see: phosphor-linux schedule list).")
+            raise CliError("There is no schedule for that device (see: matchstick schedule list).")
         if action == "remove":
             schedule.remove(udid)
             print("Schedule removed.")
@@ -630,7 +630,7 @@ def cmd_settings(args: argparse.Namespace) -> int:
     print(f"Notify command:  {config.notify_command or 'not set'}")
     print(f"Stall timeout:   {config.stall_timeout_minutes} minutes" + ("  (disabled)" if not config.stall_timeout_minutes else ""))
     if args.test_notification:
-        title, body = "Phosphor test", "This is what a scheduled-backup notice looks like."
+        title, body = "Matchstick test", "This is what a scheduled-backup notice looks like."
         if config.notify_command:
             worked, problem = notify.run_hook(config.notify_command, "test", title, body, device="Test device")
             print("Notify command: ran fine." if worked else f"Notify command failed: {problem}")
@@ -680,9 +680,9 @@ def _print_web_status(status: systemd.TimerStatus) -> None:
 
 def _web_login_note() -> str:
     if webauth.has_password():
-        return "Login: on. The page asks for the password set with 'phosphor-linux web password'."
+        return "Login: on. The page asks for the password set with 'matchstick web password'."
     return ("Login: off. Anyone who can reach these addresses can start or stop a backup, so keep them to networks "
-            "you trust, or set a password with 'phosphor-linux web password'.")
+            "you trust, or set a password with 'matchstick web password'.")
 
 
 def _web_password(args: argparse.Namespace) -> int:
@@ -715,7 +715,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         hosts = web.resolve_hosts(args.host, args.tailscale)
 
         def announce(url: str) -> None:
-            print(f"Phosphor web page: {url}", flush=True)
+            print(f"Matchstick web page: {url}", flush=True)
 
         if any(host in ("0.0.0.0", "::") for host in hosts):
             print("Warning: listening on every address. Anyone who can reach this computer can start a backup.", flush=True)
@@ -747,10 +747,10 @@ def cmd_gui(args: argparse.Namespace) -> int:
     if importlib.util.find_spec("PySide6") is None:
         raise CliError(
             "The window needs PySide6, which is not installed here.\n"
-            "Install it with: pipx install './phosphor-linux[gui]'   (or: pip install 'phosphor-linux[gui]')\n"
-            "Everything the window does is also available from this command line: phosphor-linux --help"
+            "Install it with: pipx install './matchstick[gui]'   (or: pip install 'matchstick[gui]')\n"
+            "Everything the window does is also available from this command line: matchstick --help"
         )
-    from phosphor_linux.gui.app import main as gui_main
+    from matchstick.gui.app import main as gui_main
 
     return gui_main(["--demo"] if args.demo else [])
 
@@ -762,10 +762,10 @@ def cmd_gui(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="phosphor-linux",
+        prog="matchstick",
         description="Wireless iPhone/iPad backups for Linux: back up over Wi-Fi, schedule, and manage.",
     )
-    parser.add_argument("--version", action="version", version=f"phosphor-linux {__version__}")
+    parser.add_argument("--version", action="version", version=f"matchstick {__version__}")
     sub = parser.add_subparsers(dest="command")
     device_help = "UDID, the end of one, or the device's name. Optional when only one device is visible."
 
@@ -848,10 +848,10 @@ def build_parser() -> argparse.ArgumentParser:
     b = bsub.add_parser("clean", help="Remove a half-finished backup so a full one can run")
     b.add_argument("backup", help="The device's UDID (the folder name)")
     b.add_argument("--permanent", action="store_true")
-    b = bsub.add_parser("export", help="Pack a backup into a portable .phosphor archive")
+    b = bsub.add_parser("export", help="Pack a backup into a portable .matchstick archive")
     b.add_argument("backup")
     b.add_argument("destination", help="Folder to write the archive into")
-    b = bsub.add_parser("import", help="Unpack a .phosphor archive into the backup folder")
+    b = bsub.add_parser("import", help="Unpack a .matchstick archive into the backup folder")
     b.add_argument("archive")
     p.set_defaults(func=cmd_backups, is_async=False)
 
@@ -895,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stall-timeout", type=int, metavar="MINUTES")
     p.add_argument("--notify-command", metavar="COMMAND",
                    help="Shell command run when a scheduled backup starts, completes or fails ('none' to clear). "
-                        "It gets PHOSPHOR_EVENT, PHOSPHOR_TITLE, PHOSPHOR_MESSAGE, PHOSPHOR_DEVICE and PHOSPHOR_UDID.")
+                        "It gets MATCHSTICK_EVENT, MATCHSTICK_TITLE, MATCHSTICK_MESSAGE, MATCHSTICK_DEVICE and MATCHSTICK_UDID.")
     p.add_argument("--test-notification", action="store_true", help="Send a test notification now")
     p.set_defaults(func=cmd_settings, is_async=False)
 
@@ -939,13 +939,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             return int(asyncio.run(args.func(args)) or 0)
         return int(args.func(args) or 0)
     except (CliError, backups.BackupError, web.WebError) as exc:
-        print(f"phosphor-linux: {exc}", file=sys.stderr)
+        print(f"matchstick: {exc}", file=sys.stderr)
         return 1
     except device.DeviceError as exc:
-        print(f"phosphor-linux: {exc.message}", file=sys.stderr)
+        print(f"matchstick: {exc.message}", file=sys.stderr)
         return backup_job.EXIT_UNAVAILABLE if exc.retry_later else 1
     except ValueError as exc:
-        print(f"phosphor-linux: {exc}", file=sys.stderr)
+        print(f"matchstick: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\nCancelled.", file=sys.stderr)

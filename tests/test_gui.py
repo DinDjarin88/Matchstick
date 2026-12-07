@@ -8,16 +8,16 @@ import time
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("PHOSPHOR_DEMO_STEP_SECONDS", "0.03")
+os.environ.setdefault("MATCHSTICK_DEMO_STEP_SECONDS", "0.03")
 pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
-from phosphor_linux import backup_job, backups, schedule, settings, systemd  # noqa: E402
-from phosphor_linux.gui import controller as ctl  # noqa: E402
-from phosphor_linux.gui.backend import DemoBackend  # noqa: E402
-from phosphor_linux.gui.main_window import PAGE_BACKUPS, PAGE_SCHEDULE, PAGE_SETTINGS, MainWindow  # noqa: E402
-from phosphor_linux.models import NETWORK  # noqa: E402
+from matchstick import backup_job, backups, schedule, settings, systemd  # noqa: E402
+from matchstick.gui import controller as ctl  # noqa: E402
+from matchstick.gui.backend import DemoBackend  # noqa: E402
+from matchstick.gui.main_window import PAGE_BACKUPS, PAGE_SCHEDULE, PAGE_SETTINGS, MainWindow  # noqa: E402
+from matchstick.models import NETWORK  # noqa: E402
 
 SAM = "00008140-001A2B3C4D5E6F70"
 IPAD = "00008112-000F1E2D3C4B5A69"
@@ -220,7 +220,7 @@ def test_settings_page_shows_and_changes_the_folder(app, window, root, sandbox):
 
 
 def test_encryption_dialog_checks_what_was_typed(app):
-    from phosphor_linux.gui.devices_page import EncryptionDialog
+    from matchstick.gui.devices_page import EncryptionDialog
 
     turning_on = EncryptionDialog("Sam’s iPhone", False)
     turning_on._accept()
@@ -263,7 +263,7 @@ def test_this_pyside_build_keeps_its_reference_counts(app):
     """PySide6 6.12.0 on Python < 3.12 loses a reference to None or True on every call that returns
     one, and eventually aborts the interpreter. The window refuses to start on such a build; this
     test says so loudly if the test environment itself has one."""
-    from phosphor_linux.gui import events
+    from matchstick.gui import events
 
     assert not events.binding_loses_references(), (
         "this PySide6 build is faulty on this Python; install 'PySide6-Essentials>=6.8,<6.12'"
@@ -271,8 +271,8 @@ def test_this_pyside_build_keeps_its_reference_counts(app):
 
 
 def test_notifications_reach_every_subscriber_in_order(app):
-    from phosphor_linux.gui.bridge import AsyncBridge
-    from phosphor_linux.gui.events import Callbacks
+    from matchstick.gui.bridge import AsyncBridge
+    from matchstick.gui.events import Callbacks
 
     calls = Callbacks()
     seen: list = []
@@ -295,8 +295,8 @@ def test_notifications_reach_every_subscriber_in_order(app):
 
 
 def test_pairing_without_a_cable_from_the_window(app, window):
-    from phosphor_linux import device as dev
-    from phosphor_linux.gui.devices_page import WirelessPairDialog
+    from matchstick import device as dev
+    from matchstick.gui.devices_page import WirelessPairDialog
 
     assert [a.text() for a in window.devices_page.add_button.menu().actions()] == [
         "Import Trust From Another Computer…", "Pair Without a Cable (iOS 27+)…",
@@ -317,7 +317,7 @@ def test_pairing_without_a_cable_from_the_window(app, window):
 
 
 def test_closing_the_pairing_dialog_stops_the_pairing(app, window):
-    from phosphor_linux.gui.devices_page import WirelessPairDialog
+    from matchstick.gui.devices_page import WirelessPairDialog
 
     dialog = WirelessPairDialog(window, window)
     dialog.show()

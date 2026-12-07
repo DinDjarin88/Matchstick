@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from phosphor_linux import notify
-from phosphor_linux.gui.demo_worker import write_placeholder_backup
+from matchstick import notify
+from matchstick.gui.demo_worker import write_placeholder_backup
 
 REAL_NOTIFY_SEND = notify.send
 
@@ -25,7 +25,7 @@ def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     # Never pop real notifications or talk to a real systemd from tests.
-    monkeypatch.setattr("phosphor_linux.notify.send", lambda *args, **kwargs: False)
+    monkeypatch.setattr("matchstick.notify.send", lambda *args, **kwargs: False)
     # pymobiledevice3 fixes its record folder at import time; point it at the sandbox too, so
     # tests never read or write the real pair records.
     records = home / ".local" / "share" / "pymobiledevice3"

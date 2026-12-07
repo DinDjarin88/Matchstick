@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from phosphor_linux import backups
-from phosphor_linux.backups import Health
+from matchstick import backups
+from matchstick.backups import Health
 
 from conftest import OTHER, UDID
 
@@ -149,7 +149,7 @@ def test_delete_incomplete_refuses_symlinks(root, sandbox):
 
 
 def test_unmounted_volume_detection(sandbox):
-    assert backups.unmounted_volume_name(Path("/media/sam/BackupDrive/Phosphor")) == "BackupDrive"
+    assert backups.unmounted_volume_name(Path("/media/sam/BackupDrive/Matchstick")) == "BackupDrive"
     assert backups.unmounted_volume_name(Path("/run/media/sam/NAS/iphone")) == "NAS"
     assert backups.unmounted_volume_name(Path("/mnt/nas/backups")) == "nas"
     assert backups.unmounted_volume_name(sandbox / "Backups") is None
@@ -157,7 +157,7 @@ def test_unmounted_volume_detection(sandbox):
 
 
 def test_validate_refuses_to_create_a_folder_on_an_absent_drive():
-    ok, reason = backups.validate_backup_directory(Path("/media/nobody/GoneDrive/Phosphor Backups"))
+    ok, reason = backups.validate_backup_directory(Path("/media/nobody/GoneDrive/Matchstick Backups"))
     assert not ok and "GoneDrive" in reason and "not mounted" in reason
     assert not Path("/media/nobody").exists()
 
@@ -182,7 +182,7 @@ def test_validate_rejects_a_file_and_an_unwritable_folder(sandbox):
 def test_cloud_folder_warning(sandbox):
     assert backups.backup_directory_warning(sandbox / "Dropbox" / "iphone")
     assert backups.backup_directory_warning(sandbox / "Nextcloud")
-    assert backups.backup_directory_warning(sandbox / "Documents" / "Phosphor Backups") is None
+    assert backups.backup_directory_warning(sandbox / "Documents" / "Matchstick Backups") is None
     assert backups.backup_directory_warning(sandbox / "DropboxOther") is None
 
 
@@ -194,7 +194,7 @@ def test_archive_round_trip(root, make_backup, sandbox):
     info = backups.BackupInfo.from_directory(path)
     messages: list[str] = []
     archive = backups.export_archive(info, sandbox / "exports", progress=messages.append)
-    assert archive.suffix == ".phosphor" and archive.name.startswith("Sam's_iPhone_")
+    assert archive.suffix == ".matchstick" and archive.name.startswith("Sam's_iPhone_")
     assert messages[-1].startswith("Archive created")
     assert not list((sandbox / "exports").glob(".*partial"))
 
@@ -224,7 +224,7 @@ def _file(name: str, data: bytes = b"x") -> tuple[tarfile.TarInfo, bytes]:
 
 def test_import_rejects_paths_that_escape(root, sandbox):
     for name in ("../evil.txt", "/etc/evil", "UDID/../../evil"):
-        archive = _tar(sandbox / "bad.phosphor", [_file(name)])
+        archive = _tar(sandbox / "bad.matchstick", [_file(name)])
         with pytest.raises(backups.BackupError, match="unsafe"):
             backups.import_archive(archive, root)
     assert not (sandbox / "evil.txt").exists()
@@ -235,20 +235,20 @@ def test_import_rejects_links(root, sandbox):
     link = tarfile.TarInfo("UDID/escape")
     link.type = tarfile.SYMTYPE
     link.linkname = "/etc"
-    archive = _tar(sandbox / "link.phosphor", [(link, b""), _file("UDID/escape/passwd")])
+    archive = _tar(sandbox / "link.matchstick", [(link, b""), _file("UDID/escape/passwd")])
     with pytest.raises(backups.BackupError, match="unsafe"):
         backups.import_archive(archive, root)
     assert list(root.iterdir()) == []
 
 
 def test_import_rejects_archives_that_are_not_one_backup(root, sandbox):
-    two = _tar(sandbox / "two.phosphor", [_file("A/Info.plist"), _file("B/Info.plist")])
+    two = _tar(sandbox / "two.matchstick", [_file("A/Info.plist"), _file("B/Info.plist")])
     with pytest.raises(backups.BackupError, match="exactly one"):
         backups.import_archive(two, root)
-    hollow = _tar(sandbox / "hollow.phosphor", [_file("A/readme.txt")])
+    hollow = _tar(sandbox / "hollow.matchstick", [_file("A/readme.txt")])
     with pytest.raises(backups.BackupError, match="complete iOS backup"):
         backups.import_archive(hollow, root)
-    garbage = sandbox / "garbage.phosphor"
+    garbage = sandbox / "garbage.matchstick"
     garbage.write_bytes(b"this is not a tar file")
     with pytest.raises(backups.BackupError, match="could not be read"):
         backups.import_archive(garbage, root)

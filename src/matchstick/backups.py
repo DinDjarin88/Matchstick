@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote
 
-from phosphor_linux.models import model_name
+from matchstick.models import model_name
 
 INFO_PLIST = "Info.plist"
 STATUS_PLIST = "Status.plist"
@@ -30,7 +30,7 @@ MANIFEST_PLIST = "Manifest.plist"
 MANIFEST_DB = "Manifest.db"
 KNOWN_MARKERS = (INFO_PLIST, STATUS_PLIST, MANIFEST_PLIST, MANIFEST_DB, "Manifest.mbdb")
 
-ARCHIVE_EXTENSION = "phosphor"
+ARCHIVE_EXTENSION = "matchstick"
 
 ProgressFn = Callable[[str], None]
 
@@ -243,7 +243,7 @@ def is_marked_unfinished(path: Path) -> bool:
 
 
 def mark_unfinished(path: Path) -> None:
-    unfinished_marker(path).write_text("This backup has not finished yet. Phosphor continues it on the next run.\n")
+    unfinished_marker(path).write_text("This backup has not finished yet. Matchstick continues it on the next run.\n")
 
 
 def clear_unfinished(path: Path) -> None:
@@ -386,7 +386,7 @@ def validate_backup_directory(path: Path, create_if_missing: bool = True) -> tup
         return False, f"{path} exists but is not a folder."
     if not os.access(path, os.R_OK | os.W_OK | os.X_OK):
         return False, (
-            f"Phosphor cannot read or write {path}. Check the folder's permissions, "
+            f"Matchstick cannot read or write {path}. Check the folder's permissions, "
             "or choose a different backup folder in Settings."
         )
     return True, None
@@ -539,7 +539,7 @@ def delete_incomplete(
 
 
 # ---------------------------------------------------------------------------
-# .phosphor archives (a gzip-compressed tar of one backup folder)
+# .matchstick archives (a gzip-compressed tar of one backup folder)
 # ---------------------------------------------------------------------------
 
 
@@ -555,7 +555,7 @@ def export_archive(
     progress: Optional[ProgressFn] = None,
     cancel: Optional[threading.Event] = None,
 ) -> Path:
-    """Pack a backup into a portable ``.phosphor`` file and return its path.
+    """Pack a backup into a portable ``.matchstick`` file and return its path.
 
     The archive is written beside its final name and renamed into place only when complete,
     so a failed or cancelled export never damages an earlier archive of the same name.
@@ -607,7 +607,7 @@ def _safe_member_name(name: str) -> Optional[str]:
 
 
 def import_archive(archive: Path, root: Path, progress: Optional[ProgressFn] = None) -> Path:
-    """Unpack a ``.phosphor`` archive into the backup folder and return the new backup's path.
+    """Unpack a ``.matchstick`` archive into the backup folder and return the new backup's path.
 
     Only plain files and folders are accepted (a real backup contains nothing else), paths may
     not leave the destination, and an existing backup is never overwritten.

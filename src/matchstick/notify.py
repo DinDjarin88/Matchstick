@@ -12,7 +12,7 @@ import os
 import shutil
 import subprocess
 
-from phosphor_linux import settings
+from matchstick import settings
 
 STARTED, COMPLETED, FAILED = "started", "completed", "failed"
 HOOK_TIMEOUT = 30
@@ -22,7 +22,7 @@ def _desktop(title: str, body: str, urgent: bool) -> bool:
     tool = shutil.which("notify-send")
     if not tool:
         return False
-    command = [tool, "--app-name=Phosphor", "--icon=phosphor-linux"]
+    command = [tool, "--app-name=Matchstick", "--icon=matchstick"]
     if urgent:
         command.append("--urgency=critical")
     command += ["--", title, body]
@@ -40,11 +40,11 @@ def run_hook(command: str, event: str, title: str, body: str = "", device: str =
     """
     environment = dict(os.environ)
     environment.update({
-        "PHOSPHOR_EVENT": event,
-        "PHOSPHOR_TITLE": title,
-        "PHOSPHOR_MESSAGE": body,
-        "PHOSPHOR_DEVICE": device,
-        "PHOSPHOR_UDID": udid,
+        "MATCHSTICK_EVENT": event,
+        "MATCHSTICK_TITLE": title,
+        "MATCHSTICK_MESSAGE": body,
+        "MATCHSTICK_DEVICE": device,
+        "MATCHSTICK_UDID": udid,
     })
     try:
         result = subprocess.run(

@@ -11,8 +11,8 @@ import datetime as dt
 from dataclasses import asdict, dataclass, fields
 from typing import Callable, Iterable, Optional
 
-from phosphor_linux import paths, store
-from phosphor_linux.models import Device
+from matchstick import paths, store
+from matchstick.models import Device
 
 
 @dataclass

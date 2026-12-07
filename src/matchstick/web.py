@@ -1,8 +1,8 @@
 """A web page for servers: see devices and backups, start a backup, follow it from a phone.
 
 Meant for a headless machine reached over a private network such as a tailnet: bind it to that
-network's address (``phosphor-linux web serve --tailscale``) and open it from any device on the
-network. A password can be set (``phosphor-linux web password``, see `webauth`); until one is,
+network's address (``matchstick web serve --tailscale``) and open it from any device on the
+network. A password can be set (``matchstick web password``, see `webauth`); until one is,
 there is no login and whoever can reach the port can start or cancel a backup and read device
 names. Either way, bind it only to an address that is private to you; never to a public one.
 
@@ -30,9 +30,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
-from phosphor_linux import __version__, backup_job, backups, device, known_devices, notify, schedule, settings, webauth
-from phosphor_linux.backup_job import BackupOutcome, BackupRequest
-from phosphor_linux.models import NETWORK, Device
+from matchstick import __version__, backup_job, backups, device, known_devices, notify, schedule, settings, webauth
+from matchstick.backup_job import BackupOutcome, BackupRequest
+from matchstick.models import NETWORK, Device
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
@@ -210,7 +210,7 @@ class WebApp:
         self._measure_sizes = measure_sizes
         self._lock = threading.Lock()
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, name="phosphor-web-loop", daemon=True)
+        self._thread = threading.Thread(target=self._loop.run_forever, name="matchstick-web-loop", daemon=True)
         self.discovery: Optional[device.Discovery] = None
         self.scanned_at: float = 0.0
         self.scanning = False
@@ -411,7 +411,7 @@ class WebApp:
             finally:
                 self._sizing.discard(info.id)
 
-        threading.Thread(target=measure, name=f"phosphor-web-size-{info.id[-8:]}", daemon=True).start()
+        threading.Thread(target=measure, name=f"matchstick-web-size-{info.id[-8:]}", daemon=True).start()
         return None
 
     def state(self) -> dict[str, Any]:
@@ -522,7 +522,7 @@ class WebApp:
 
 def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        server_version = f"phosphor-linux/{__version__}"
+        server_version = f"matchstick/{__version__}"
         sys_version = ""
         protocol_version = "HTTP/1.1"
 
@@ -772,7 +772,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>Phosphor</title>
+<title>Matchstick</title>
 <style nonce="__NONCE__">
 :root { color-scheme: light dark; --bg:#f6f6f4; --card:#fff; --ink:#1b1b1b; --muted:#6b6b6b; --line:#e3e3df;
   --accent:#0a6ed1; --ok:#1d7a3a; --warn:#b8690a; --bad:#b3261e; --bar:#e9eef5; }
@@ -819,7 +819,7 @@ ul.plain li:first-child { border-top:0; }
 <body>
 <main>
 <header>
-  <h1>Phosphor <span class="muted" id="host"></span></h1>
+  <h1>Matchstick <span class="muted" id="host"></span></h1>
   <span><span class="muted" id="clock"></span> <button id="logout" hidden>Sign out</button></span>
 </header>
 <div id="offline" class="offline" hidden>Not reachable right now. Retrying…</div>
@@ -931,7 +931,7 @@ function renderDevices(devices) {
   const box = $('#devices'); box.replaceChildren();
   const busy = state.run && state.run.active;
   if (!devices.length) {
-    box.append(el('div', { class: 'card muted', text: state.scanned ? 'No device is known yet. Trust one over a cable or import a pair record (phosphor-linux trust import).' : 'Looking for devices…' }));
+    box.append(el('div', { class: 'card muted', text: state.scanned ? 'No device is known yet. Trust one over a cable or import a pair record (matchstick trust import).' : 'Looking for devices…' }));
     return;
   }
   for (const d of devices) {
@@ -989,7 +989,7 @@ function render() {
     el('div', { text: state.backup_dir }),
     el('div', { class: 'muted', text: state.free_space !== null ? bytes(state.free_space) + ' free' : '' }),
     state.backup_dir_warning ? el('div', { class: 'offline', text: state.backup_dir_warning }) : null,
-    state.notify_command ? null : el('div', { class: 'muted', style: 'margin-top:6px', text: 'Tip: iOS asks for the passcode before each backup. Set a notify command (phosphor-linux settings --notify-command) so scheduled runs can tell you.' }),
+    state.notify_command ? null : el('div', { class: 'muted', style: 'margin-top:6px', text: 'Tip: iOS asks for the passcode before each backup. Set a notify command (matchstick settings --notify-command) so scheduled runs can tell you.' }),
   ].filter(Boolean));
   renderHistory();
 }
@@ -1014,7 +1014,7 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>Phosphor: sign in</title>
+<title>Matchstick: sign in</title>
 <style nonce="__NONCE__">
 :root { color-scheme: light dark; --bg:#f6f6f4; --card:#fff; --ink:#1b1b1b; --muted:#6b6b6b; --line:#e3e3df;
   --accent:#0a6ed1; --bad:#b3261e; }
@@ -1035,7 +1035,7 @@ button:disabled { opacity:.45; cursor:default; }
 </head>
 <body>
 <main>
-<h1>Phosphor</h1>
+<h1>Matchstick</h1>
 <form id="login">
   <label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>

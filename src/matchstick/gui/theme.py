@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
 
-ACCENT = "#5654D6"  # Phosphor's indigo
+ACCENT = "#5654D6"  # Matchstick's indigo
 ACCENT_DARK_MODE = "#8E8CF4"
 
 LIGHT = {

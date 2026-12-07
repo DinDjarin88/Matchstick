@@ -13,11 +13,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from phosphor_linux import backups
-from phosphor_linux.gui import widgets as w
+from matchstick import backups
+from matchstick.gui import widgets as w
 
 if TYPE_CHECKING:
-    from phosphor_linux.gui.main_window import MainWindow
+    from matchstick.gui.main_window import MainWindow
 
 ROLE_BACKUP = Qt.UserRole + 1
 ROLE_INCOMPLETE = Qt.UserRole + 2
@@ -69,7 +69,7 @@ class BackupsPage(QWidget):
         root.addWidget(self.tree, 1)
 
         self.empty = w.label(
-            "No backups here yet. Go to Devices and press Back Up Now, or import a .phosphor archive.",
+            "No backups here yet. Go to Devices and press Back Up Now, or import a .matchstick archive.",
             role="muted", wrap=True,
         )
         root.addWidget(self.empty)
@@ -307,8 +307,8 @@ class BackupsPage(QWidget):
 
     def _import(self) -> None:
         archive, _filter = QFileDialog.getOpenFileName(
-            self, "Import a Phosphor archive", str(Path.home()),
-            f"Phosphor archives (*.{backups.ARCHIVE_EXTENSION});;All files (*)",
+            self, "Import a Matchstick archive", str(Path.home()),
+            f"Matchstick archives (*.{backups.ARCHIVE_EXTENSION});;All files (*)",
         )
         if not archive:
             return

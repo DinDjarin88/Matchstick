@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from phosphor_linux import backup_job, cli, device, paths, schedule, systemd, web, webauth
-from phosphor_linux.backup_job import BackupOutcome
-from phosphor_linux.models import NETWORK, Device
+from matchstick import backup_job, cli, device, paths, schedule, systemd, web, webauth
+from matchstick.backup_job import BackupOutcome
+from matchstick.models import NETWORK, Device
 
 from conftest import OTHER, UDID
 
@@ -160,7 +160,7 @@ def test_posts_must_be_json(served):
 
 
 def test_state_lists_the_visible_device_with_its_backup_and_schedule(served, make_backup, root, monkeypatch):
-    monkeypatch.setattr("phosphor_linux.settings.load", lambda: __import__("phosphor_linux").settings.Settings(backup_dir=str(root)))
+    monkeypatch.setattr("matchstick.settings.load", lambda: __import__("matchstick").settings.Settings(backup_dir=str(root)))
     make_backup(UDID, "Sam's iPhone", hours_ago=2)
     schedule.configure(UDID, "Sam's iPhone", enabled=True, frequency=schedule.DAILY, preferred_hour=21, preferred_minute=30)
     url, _app = served()
@@ -175,7 +175,7 @@ def test_state_lists_the_visible_device_with_its_backup_and_schedule(served, mak
 
 
 def test_devices_with_a_backup_but_out_of_reach_are_still_listed(served, make_backup, root, monkeypatch):
-    from phosphor_linux import settings
+    from matchstick import settings
 
     monkeypatch.setattr(settings, "load", lambda: settings.Settings(backup_dir=str(root)))
     make_backup(OTHER, "Old iPad")
@@ -202,7 +202,7 @@ def test_a_broken_scan_is_reported_not_fatal(served):
 
 
 def test_backup_runs_to_completion_and_the_page_sees_each_stage(served, root, monkeypatch):
-    from phosphor_linux import settings
+    from matchstick import settings
 
     monkeypatch.setattr(settings, "load", lambda: settings.Settings(backup_dir=str(root), stall_timeout_minutes=7))
     runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete", route="Network", full=True, udid=UDID))
@@ -336,7 +336,7 @@ def test_serve_explains_a_busy_port(served):
 def test_web_service_unit_restarts_and_carries_the_options(monkeypatch):
     monkeypatch.setattr(systemd.sys, "executable", "/opt/venv/bin/python")
     unit = systemd.web_service_unit(["--tailscale", "--port", "8787"])
-    assert 'ExecStart="/opt/venv/bin/python" "-m" "phosphor_linux" "web" "serve" "--tailscale" "--port" "8787"' in unit
+    assert 'ExecStart="/opt/venv/bin/python" "-m" "matchstick" "web" "serve" "--tailscale" "--port" "8787"' in unit
     assert "Restart=on-failure" in unit and "StartLimitIntervalSec=0" in unit and "WantedBy=default.target" in unit
 
 

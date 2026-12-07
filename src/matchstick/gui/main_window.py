@@ -12,16 +12,16 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from phosphor_linux import backup_job, backups, device, doctor, known_devices, schedule, settings
-from phosphor_linux.backup_job import BackupRequest
-from phosphor_linux.gui import controller as ctl
-from phosphor_linux.gui import widgets as w
-from phosphor_linux.gui.backend import Backend
-from phosphor_linux.gui.backups_page import BackupsPage
-from phosphor_linux.gui.bridge import AsyncBridge
-from phosphor_linux.gui.devices_page import DevicesPage
-from phosphor_linux.gui.schedule_page import SchedulePage
-from phosphor_linux.gui.settings_page import SettingsPage
+from matchstick import backup_job, backups, device, doctor, known_devices, schedule, settings
+from matchstick.backup_job import BackupRequest
+from matchstick.gui import controller as ctl
+from matchstick.gui import widgets as w
+from matchstick.gui.backend import Backend
+from matchstick.gui.backups_page import BackupsPage
+from matchstick.gui.bridge import AsyncBridge
+from matchstick.gui.devices_page import DevicesPage
+from matchstick.gui.schedule_page import SchedulePage
+from matchstick.gui.settings_page import SettingsPage
 
 PAGE_DEVICES, PAGE_BACKUPS, PAGE_SCHEDULE, PAGE_SETTINGS = range(4)
 
@@ -80,7 +80,7 @@ class MainWindow(QMainWindow):
         self._activity_rows: dict[str, ActivityRow] = {}
         self._closing = False
 
-        self.setWindowTitle("Phosphor" + (" (demo)" if backend.demo else ""))
+        self.setWindowTitle("Matchstick" + (" (demo)" if backend.demo else ""))
         self.resize(1040, 720)
         self.setMinimumSize(860, 560)
         self._build()
@@ -123,7 +123,7 @@ class MainWindow(QMainWindow):
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(12, 18, 12, 14)
         side.setSpacing(4)
-        brand = w.label("Phosphor")
+        brand = w.label("Matchstick")
         brand.setObjectName("brand")
         side.addWidget(brand)
         sub = w.label("Wireless backups for Linux" if not self.backend.demo else "Demo: invented devices")
@@ -365,7 +365,7 @@ class MainWindow(QMainWindow):
         if self.controller.any_active():
             answer = QMessageBox.question(
                 self, "Backup Running",
-                "A backup is still running. Closing Phosphor cancels it.\n\nClose anyway?",
+                "A backup is still running. Closing Matchstick cancels it.\n\nClose anyway?",
             )
             if answer != QMessageBox.Yes:
                 event.ignore()

@@ -9,11 +9,11 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QListWidget, QListWidgetItem, QMessageBox, QVBoxLayout, QWidget,
 )
 
-from phosphor_linux import __version__, backups, device, doctor, paths, settings
-from phosphor_linux.gui import widgets as w
+from matchstick import __version__, backups, device, doctor, paths, settings
+from matchstick.gui import widgets as w
 
 if TYPE_CHECKING:
-    from phosphor_linux.gui.main_window import MainWindow
+    from matchstick.gui.main_window import MainWindow
 
 
 class SettingsPage(QWidget):
@@ -82,7 +82,7 @@ class SettingsPage(QWidget):
 
         backend = device.backend_version() or "not installed"
         root.addWidget(w.label(
-            f"Phosphor for Linux {__version__} · pymobiledevice3 {backend} · settings in {paths.config_dir()}\n"
+            f"Matchstick {__version__} · pymobiledevice3 {backend} · settings in {paths.config_dir()}\n"
             "A Linux port of Phosphor by Moamen Basel and contributors (MIT licence).",
             role="small", wrap=True, selectable=True))
         self._checked_once = False

@@ -1,6 +1,6 @@
 """Running one backup.
 
-A backup always runs in its own process (``phosphor-linux backup … --json``). That keeps the
+A backup always runs in its own process (``matchstick backup … --json``). That keeps the
 window responsive, lets a run be cancelled by signalling the process, and means the app, the
 command line and the scheduled runner all drive exactly the same code. `run_backup` is what
 that process executes; `spawn_backup` is how another process starts one and follows it.
@@ -24,8 +24,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from phosphor_linux import backups, device, paths, store
-from phosphor_linux.backups import Health
+from matchstick import backups, device, paths, store
+from matchstick.backups import Health
 
 MODE_AUTO = "auto"  # incremental when a complete backup exists, otherwise the first full backup
 MODE_FULL = "full"
@@ -255,7 +255,7 @@ async def _run_locked(
     if not ok:
         return _failure(
             "Backup Folder Not Accessible",
-            reason or "Phosphor cannot read or write the selected backup folder.",
+            reason or "Matchstick cannot read or write the selected backup folder.",
             details=str(root),
             recovery=RECOVER_OPEN_SETTINGS,
             retry_later=backups.unmounted_volume_name(root) is not None,
@@ -460,7 +460,7 @@ async def _transfer(lockdown: Any, root: Path, full: bool, stall_timeout: float,
 
 DEBUG_LOG_BYTES = 2_000_000
 LOOP_LAG_SECONDS = 3.0  # this process answers the device's heartbeat; note when it could not have
-PHONE_LOG_ENV = "PHOSPHOR_PHONE_LOG"
+PHONE_LOG_ENV = "MATCHSTICK_PHONE_LOG"
 # The device's own account of a drop: its heartbeat watcher, lockdown, the backup agent's
 # complaints, Wi-Fi link changes, and processes killed for memory.
 PHONE_LOG_WANTED = re.compile(
@@ -471,7 +471,7 @@ PHONE_LOG_WANTED = re.compile(
     re.IGNORECASE,
 )
 
-log = logging.getLogger("phosphor_linux.backup")
+log = logging.getLogger("matchstick.backup")
 
 
 def start_debug_log() -> Optional[logging.Handler]:
@@ -488,7 +488,7 @@ def start_debug_log() -> Optional[logging.Handler]:
         return None
     handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
     for name, level in (("pymobiledevice3", logging.WARNING), ("pymobiledevice3.lockdown", logging.DEBUG),
-                        ("phosphor_linux", logging.INFO)):
+                        ("matchstick", logging.INFO)):
         logger = logging.getLogger(name)
         logger.setLevel(level)
         logger.addHandler(handler)
@@ -563,7 +563,7 @@ def json_emitter(stream: Any = None) -> Emit:
 
 def backup_command(request: BackupRequest) -> list[str]:
     command = [
-        sys.executable, "-m", "phosphor_linux", "backup", request.udid,
+        sys.executable, "-m", "matchstick", "backup", request.udid,
         "--mode", request.mode, "--route", request.route,
         "--backup-dir", str(request.root),
         "--stall-timeout", str(int(request.stall_timeout // 60)),

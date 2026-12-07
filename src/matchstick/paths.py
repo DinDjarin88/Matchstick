@@ -1,4 +1,4 @@
-"""Where Phosphor keeps things on Linux (XDG base directories)."""
+"""Where Matchstick keeps things on Linux (XDG base directories)."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import os
 import re
 from pathlib import Path
 
-APP_DIR_NAME = "phosphor"
-BACKUP_FOLDER_NAME = "Phosphor Backups"
+APP_DIR_NAME = "matchstick"
+BACKUP_FOLDER_NAME = "Matchstick Backups"
 
 
 def _xdg(env: str, fallback: str) -> Path:
@@ -16,12 +16,12 @@ def _xdg(env: str, fallback: str) -> Path:
 
 
 def config_dir() -> Path:
-    """Settings and schedules: ~/.config/phosphor."""
+    """Settings and schedules: ~/.config/matchstick."""
     return _xdg("XDG_CONFIG_HOME", ".config") / APP_DIR_NAME
 
 
 def state_dir() -> Path:
-    """Logs, locks and run history: ~/.local/state/phosphor."""
+    """Logs, locks and run history: ~/.local/state/matchstick."""
     return _xdg("XDG_STATE_HOME", ".local/state") / APP_DIR_NAME
 
 

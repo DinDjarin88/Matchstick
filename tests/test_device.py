@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from phosphor_linux import device, known_devices, queueing
-from phosphor_linux.models import NETWORK, USB, Device
+from matchstick import device, known_devices, queueing
+from matchstick.models import NETWORK, USB, Device
 
 from conftest import OTHER, UDID
 

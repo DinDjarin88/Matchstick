@@ -5,10 +5,10 @@ import datetime as dt
 
 import pytest
 
-from phosphor_linux import device, schedule, settings
-from phosphor_linux.backup_job import BackupOutcome, MODE_AUTO, MODE_FULL
-from phosphor_linux.models import NETWORK, USB, Device
-from phosphor_linux.schedule import Schedule
+from matchstick import device, schedule, settings
+from matchstick.backup_job import BackupOutcome, MODE_AUTO, MODE_FULL
+from matchstick.models import NETWORK, USB, Device
+from matchstick.schedule import Schedule
 
 from conftest import OTHER, UDID
 
@@ -108,7 +108,7 @@ def test_two_writers_keep_each_others_fields():
 
 
 def test_damaged_schedule_file_is_treated_as_empty(sandbox):
-    from phosphor_linux import paths
+    from matchstick import paths
 
     paths.schedules_file().parent.mkdir(parents=True, exist_ok=True)
     paths.schedules_file().write_text("{not json")

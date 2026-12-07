@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from phosphor_linux import backup_job, backups, device, store
-from phosphor_linux.backup_job import BackupRequest
-from phosphor_linux.gui.demo_worker import write_placeholder_backup
+from matchstick import backup_job, backups, device, store
+from matchstick.backup_job import BackupRequest
+from matchstick.gui.demo_worker import write_placeholder_backup
 
 from conftest import UDID
 
@@ -371,7 +371,7 @@ def test_a_dropped_connection_is_logged_with_its_time_and_reason(root, fake_devi
 def test_the_backup_process_keeps_a_debug_log_of_the_link(root, fake_device, sandbox, monkeypatch):
     import logging
 
-    from phosphor_linux import paths
+    from matchstick import paths
 
     handler = backup_job.start_debug_log()
     try:
@@ -379,7 +379,7 @@ def test_the_backup_process_keeps_a_debug_log_of_the_link(root, fake_device, san
         FakeService.behaviour = "lost"
         run(BackupRequest(UDID, root, route=device.ROUTE_WIFI, resume_wait=0))
     finally:
-        for name in ("pymobiledevice3", "pymobiledevice3.lockdown", "phosphor_linux"):
+        for name in ("pymobiledevice3", "pymobiledevice3.lockdown", "matchstick"):
             logging.getLogger(name).removeHandler(handler)
         handler.close()
     text = paths.debug_log_file().read_text()

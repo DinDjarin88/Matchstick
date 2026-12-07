@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
-from phosphor_linux.models import NETWORK, USB, Device
+from matchstick.models import NETWORK, USB, Device
 
 ROUTE_AUTO = "auto"  # USB when plugged in, otherwise Wi-Fi
 ROUTE_USB = "usb"
@@ -37,8 +37,8 @@ VIA_REMOTEPAIRING = "remotepairing"  # paired without a cable (iOS 27+), reached
 NO_TRUST = (
     "This computer does not hold trust for that device yet. Do one of these, once: plug the device "
     "in and tap Trust; or copy its pair record from a computer that already trusts it "
-    "(phosphor-linux trust import); or, on iOS 27 and later, pair without a cable "
-    "(phosphor-linux pair --wireless)."
+    "(matchstick trust import); or, on iOS 27 and later, pair without a cable "
+    "(matchstick pair --wireless)."
 )
 
 DETAIL_TIMEOUT = 8.0
@@ -83,7 +83,7 @@ def _require_backend() -> None:
         import pymobiledevice3  # noqa: F401
     except ImportError as exc:
         raise BackendMissingError(
-            "pymobiledevice3 is not installed. Install it with: pipx inject phosphor-linux pymobiledevice3",
+            "pymobiledevice3 is not installed. Install it with: pipx inject matchstick pymobiledevice3",
             details=str(exc),
         ) from exc
 
@@ -180,8 +180,8 @@ def describe_exception(exc: BaseException) -> tuple[str, bool]:
     if isinstance(exc, OSError) and exc.errno == errno.EAFNOSUPPORT:
         return (
             "Devices cannot be found on Wi-Fi because IPv6 is switched off in this computer's kernel "
-            "(Bonjour discovery needs it). Re-enable IPv6, or tell Phosphor the device's address "
-            "(phosphor-linux address), or back up over USB.",
+            "(Bonjour discovery needs it). Re-enable IPv6, or tell Matchstick the device's address "
+            "(matchstick address), or back up over USB.",
             False,
         )
     if isinstance(exc, OSError) and ("5353" in text or exc.errno in (errno.EADDRINUSE, errno.EACCES)):
@@ -356,7 +356,7 @@ async def scan_remotepairing(timeout: float = WIFI_BROWSE_TIMEOUT) -> list[Devic
     """Devices paired without a cable that are answering on the network right now."""
     if not remote_records():
         return []  # nothing was ever paired this way: do not spend a browse on it
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
     from pymobiledevice3.remote.tunnel_service import get_remote_pairing_tunnel_services
 
     found: list[Device] = []
@@ -387,7 +387,7 @@ async def scan_wifi(timeout: float = WIFI_BROWSE_TIMEOUT) -> list[Device]:
     devices paired without a cable. One of them failing does not hide what the others found.
     """
     _require_backend()
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
 
     found: list[Device] = []
     error: Optional[BaseException] = None
@@ -464,7 +464,7 @@ async def discover(include_wifi: bool = True, wifi_timeout: float = WIFI_BROWSE_
     usb_devices, wifi_devices = await asyncio.gather(usb_side(), wifi_side())
     result.devices = merge_devices(usb_devices, wifi_devices)
     with contextlib.suppress(Exception):
-        from phosphor_linux import known_devices
+        from matchstick import known_devices
 
         known_devices.remember(result.devices)
     return result
@@ -526,7 +526,7 @@ def remote_record_for(udid: str) -> Optional[str]:
     records = remote_records()
     if not records:
         return None
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
 
     known = known_devices.get(udid)
     if known is not None and known.remote_record in records:
@@ -536,7 +536,7 @@ def remote_record_for(udid: str) -> Optional[str]:
 
 def udid_for_remote_record(identifier: str) -> str:
     """The device a wireless pairing record belongs to; empty when that is not known yet."""
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
 
     for udid, known in known_devices.load().items():
         if known.remote_record == identifier:
@@ -570,14 +570,14 @@ def use_patient_keepalive() -> bool:
     original = getattr(osutil, "set_keepalive", None)
     if original is None:
         return False
-    if getattr(original, "phosphor_patient", False):
+    if getattr(original, "matchstick_patient", False):
         return True
     idle, interval, fails = PATIENT_KEEPALIVE
 
     def set_keepalive(sock: Any, *_args: Any, **_kwargs: Any) -> None:
         original(sock, after_idle_sec=idle, interval_sec=interval, max_fails=fails)
 
-    set_keepalive.phosphor_patient = True  # type: ignore[attr-defined]
+    set_keepalive.matchstick_patient = True  # type: ignore[attr-defined]
     try:
         osutil.set_keepalive = set_keepalive
     except Exception:
@@ -586,7 +586,7 @@ def use_patient_keepalive() -> bool:
 
 
 async def _open_mobdev2(udid: str, browse_timeout: float) -> Optional[Any]:
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
     from pymobiledevice3.lockdown import create_using_mobdev2, create_using_tcp
 
     if not await has_pair_record(udid):
@@ -663,7 +663,7 @@ class _HeartbeatThread:
         self.beats = 0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._task: Optional[asyncio.Task[None]] = None
-        self._thread = threading.Thread(target=self._run, name="phosphor-heartbeat", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="matchstick-heartbeat", daemon=True)
 
     def start(self, timeout: float = 20.0) -> bool:
         self._thread.start()
@@ -939,7 +939,7 @@ async def export_pair_record(udid: str) -> bytes:
     if record is None:
         raise DeviceError(
             "This computer has no pair record for that device. Plug it in, unlock it and tap Trust first "
-            "(phosphor-linux pair)."
+            "(matchstick pair)."
         )
     missing = [key for key in REQUIRED_PAIR_KEYS if key not in record]
     if missing:
@@ -950,13 +950,13 @@ async def export_pair_record(udid: str) -> bytes:
 async def import_pair_record(data: bytes, udid: Optional[str] = None, address: Optional[str] = None) -> Device:
     """Adopt a pair record made on another computer, so this one never needs the cable.
 
-    The record is the file Finder, iTunes, usbmuxd or Phosphor wrote when Trust was tapped:
+    The record is the file Finder, iTunes, usbmuxd or Matchstick wrote when Trust was tapped:
     ``/var/db/lockdown/<UDID>.plist`` on a Mac, ``C:\\ProgramData\\Apple\\Lockdown\\<UDID>.plist``
     on Windows, ``/var/lib/lockdown/<UDID>.plist`` on Linux. The device accepts it from any
     computer. ``address`` is optional: where to find the device when Bonjour cannot.
     """
     _require_backend()
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
     from pymobiledevice3.lockdown import create_using_tcp
 
     try:
@@ -969,7 +969,7 @@ async def import_pair_record(data: bytes, udid: Optional[str] = None, address: O
     if missing:
         raise DeviceError(
             f"That file is not a complete pair record (missing {', '.join(missing)}). Use the <UDID>.plist "
-            "from the other computer's lockdown folder, or 'phosphor-linux trust export' there."
+            "from the other computer's lockdown folder, or 'matchstick trust export' there."
         )
 
     if udid is None and address:
@@ -1016,7 +1016,7 @@ async def import_pair_record(data: bytes, udid: Optional[str] = None, address: O
             "Saved, but the device is not answering right now. It must be on this network and awake, and "
             "Wi-Fi sync must have been switched on for it on the computer it was plugged into "
             "(Finder: 'Show this iPhone when on Wi-Fi'; iTunes: 'Sync with this iPhone over Wi-Fi'; "
-            "or 'phosphor-linux wifi on' there)."
+            "or 'matchstick wifi on' there)."
         )
     else:
         try:
@@ -1040,7 +1040,7 @@ class TrustEntry:
 
 def trusted_devices() -> list[TrustEntry]:
     """Devices this computer can reach over Wi-Fi without any further pairing."""
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
 
     known = known_devices.load()
     entries: list[TrustEntry] = []
@@ -1063,7 +1063,7 @@ def trusted_devices() -> list[TrustEntry]:
 def forget_trust(udid: str) -> list[str]:
     """Delete this computer's records for a device. The device itself still lists this computer
     until it is removed there (Settings > General > Transfer or Reset > Reset Location & Privacy)."""
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
 
     removed: list[str] = []
     home = _pmd_home()
@@ -1105,7 +1105,7 @@ async def _learn_remote_device(record: str, fallback: Optional[Device] = None) -
 
 
 def _remember_remote(device: Device, record: str) -> None:
-    from phosphor_linux import known_devices
+    from matchstick import known_devices
 
     def change(entry: Any) -> None:
         entry.remote_record = record
@@ -1153,7 +1153,7 @@ async def pair_wireless(
             details=str(exc),
         ) from exc
 
-    info = PairableHostInfo(name=host_name or socket.gethostname() or "Phosphor")
+    info = PairableHostInfo(name=host_name or socket.gethostname() or "Matchstick")
     try:
         # The device connects in to this computer on ``port`` (0: any free one), so a firewall here
         # has to let that through as well as mDNS.
@@ -1189,7 +1189,7 @@ async def pair_wireless(
         if not device.udid:
             raise DeviceError(
                 "Paired, but the device did not answer a test connection, so its identifier is not known yet. "
-                "Keep it awake and unlocked on this network and run 'phosphor-linux devices'."
+                "Keep it awake and unlocked on this network and run 'matchstick devices'."
             )
         device.error = "Paired, but the device did not answer a test connection yet. Keep it awake and try a backup."
     _remember_remote(device, record)

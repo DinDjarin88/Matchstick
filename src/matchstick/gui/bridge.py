@@ -32,7 +32,7 @@ class AsyncBridge(QObject):
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._run, name="phosphor-async", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="matchstick-async", daemon=True)
         self._closed = False
         self._thread.start()
 

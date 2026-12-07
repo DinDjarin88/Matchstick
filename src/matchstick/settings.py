@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Optional
 
-from phosphor_linux import paths, store
+from matchstick import paths, store
 
 
 @dataclass

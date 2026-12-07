@@ -1,6 +1,6 @@
 """The login for the web page: one password, a signed session cookie, and a brake on guessing.
 
-Off until a password is set (``phosphor-linux web password``). The password is kept as a scrypt
+Off until a password is set (``matchstick web password``). The password is kept as a scrypt
 hash in ``paths.web_auth_file()`` (readable by its owner only), beside the secret that signs
 session cookies. Sessions are stateless: the cookie carries its own expiry and a signature, so
 they survive a restart of the service, and setting a new password replaces the secret, which
@@ -21,9 +21,9 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from phosphor_linux import paths, store
+from matchstick import paths, store
 
-COOKIE_NAME = "phosphor_session"
+COOKIE_NAME = "matchstick_session"
 SESSION_SECONDS = 30 * 24 * 3600
 MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 1024  # scrypt of a megabyte-long guess is a cheap way to keep a server busy

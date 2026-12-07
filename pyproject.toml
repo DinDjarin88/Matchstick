@@ -3,13 +3,13 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "phosphor-linux"
+name = "matchstick"
 version = "0.1.0"
 description = "Wireless iPhone/iPad backups for Linux: back up over Wi-Fi, schedule, and manage. A Linux port of Phosphor."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-authors = [{ name = "Phosphor contributors" }]
+authors = [{ name = "Matchstick contributors" }]
 keywords = ["ios", "iphone", "ipad", "backup", "wifi", "linux", "pymobiledevice3"]
 classifiers = [
     "Operating System :: POSIX :: Linux",
@@ -30,20 +30,20 @@ gui = [
     "PySide6-Essentials>=6.8,<6.12; python_version < '3.12'",
     "PySide6-Essentials>=6.8; python_version >= '3.12'",
 ]
-dev = ["pytest>=8", "phosphor-linux[gui]"]
+dev = ["pytest>=8", "matchstick[gui]"]
 
 [project.scripts]
-phosphor-linux = "phosphor_linux.cli:main"
+matchstick = "matchstick.cli:main"
 
 [project.gui-scripts]
-phosphor-linux-gui = "phosphor_linux.gui.app:main"
+matchstick-gui = "matchstick.gui.app:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/phosphor_linux"]
+packages = ["src/matchstick"]
 
 [tool.hatch.build.targets.wheel.shared-data]
-"packaging/phosphor-linux.desktop" = "share/applications/phosphor-linux.desktop"
-"packaging/phosphor-linux.svg" = "share/icons/hicolor/scalable/apps/phosphor-linux.svg"
+"packaging/matchstick.desktop" = "share/applications/matchstick.desktop"
+"packaging/matchstick.svg" = "share/icons/hicolor/scalable/apps/matchstick.svg"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
