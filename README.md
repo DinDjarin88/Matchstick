@@ -193,6 +193,20 @@ somebody else's backup is running it is only told that the server is busy. A dev
 to nobody is seen by admins only. Removing an account leaves its devices and backups in place.
 `web password --remove` switches the login off again once the other accounts are removed.
 
+Where backups are kept is the admin's business. Admins see the backup folder on the page and can
+change it there (*Accounts*, *Storage location*); an ordinary account is never shown the path or
+the free space, only whether its backups can run. Changing the folder does not move the backups
+already made. An admin can also cap the storage an account's backups may take:
+
+```bash
+matchstick web account quota sam 200G          # or 1.5T, 500M; 'none' lifts the limit
+```
+
+An account at its quota cannot start another backup, and a backup that takes the account over
+it is stopped; what was saved is kept. Both are checked by the web page, so backups started from
+the command line or by a schedule are not held to a quota. Usage is measured from the backup
+folders of the account's devices, which takes a while for a large backup the first time.
+
 A browser stays signed in for 30 days, a new password signs that account out everywhere, and
 after five wrong passwords an address has to wait before it may try again. Passwords are kept
 only as salted scrypt hashes in `~/.config/matchstick/web-accounts.json`. Accounts are for the
@@ -281,6 +295,7 @@ matchstick web serve|install [--tailscale] [--host H] [--port P]   a page for ph
 matchstick web password [--remove] [--stdin]                       the admin password; switches the login on
 matchstick web account list | add NAME [--admin] | remove NAME | password NAME
 matchstick web account assign NAME DEVICE | unassign DEVICE           accounts with their own devices
+matchstick web account quota NAME SIZE|none                            a storage limit for an account
 matchstick web status | uninstall
 ```
 

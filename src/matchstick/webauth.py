@@ -3,6 +3,8 @@
 Off until the admin password is set (``matchstick web password``). After that there is always an
 account called ``admin``, which sees every device and manages the other accounts. Any other account
 sees and backs up only the devices the admin has given it; a device belongs to one account at most.
+The admin can also cap the storage an account's backups may take (``Account.quota``); the web page
+enforces it, see `web.WebApp`.
 
 Everything is kept in ``paths.web_accounts_file()`` (readable by its owner only): per account a
 scrypt hash of the password, whether it is an admin, and its devices; plus the secret that signs
@@ -59,6 +61,7 @@ class Account:
     digest: bytes
     admin: bool = False
     devices: tuple[str, ...] = ()
+    quota: Optional[int] = None  # bytes the backups of this account's devices may take; None: no limit
     n: int = SCRYPT_N
     r: int = SCRYPT_R
     p: int = SCRYPT_P
@@ -112,10 +115,11 @@ def _check_name(name: str) -> str:
     return name
 
 
-def _hashed(name: str, password: str, admin: bool, devices: tuple[str, ...] = ()) -> Account:
+def _hashed(name: str, password: str, admin: bool, devices: tuple[str, ...] = (), quota: Optional[int] = None) -> Account:
     _check_password(password)
     salt = secrets.token_bytes(16)
-    return Account(name=name, salt=salt, digest=_derive(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P), admin=admin, devices=devices)
+    digest = _derive(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)
+    return Account(name=name, salt=salt, digest=digest, admin=admin, devices=devices, quota=quota)
 
 
 # -- the file ------------------------------------------------------------------------
@@ -125,6 +129,7 @@ def _account_from(name: str, data: Any) -> Account:
     return Account(
         name=name, salt=bytes.fromhex(data["salt"]), digest=bytes.fromhex(data["hash"]),
         admin=bool(data.get("admin", False)), devices=tuple(str(u) for u in data.get("devices", []) if u),
+        quota=int(data["quota"]) if isinstance(data.get("quota"), (int, float)) and data["quota"] > 0 else None,
         n=int(data.get("n", SCRYPT_N)), r=int(data.get("r", SCRYPT_R)), p=int(data.get("p", SCRYPT_P)),
     )
 
@@ -175,7 +180,7 @@ def _save(book: Book) -> None:
         "secret": book.secret.hex(),
         "accounts": {
             a.name: {"salt": a.salt.hex(), "hash": a.digest.hex(), "n": a.n, "r": a.r, "p": a.p,
-                     "admin": a.admin, "devices": list(a.devices)}
+                     "admin": a.admin, "devices": list(a.devices), "quota": a.quota}
             for a in book.accounts.values()
         },
     })
@@ -220,7 +225,7 @@ def set_password(password: str, name: str = ADMIN) -> None:
         old = book.accounts.get(name)
         if old is None:
             raise AuthError(f"There is no account called '{name}'.")
-        return replace(book, accounts={**book.accounts, name: _hashed(name, password, old.admin, old.devices)})
+        return replace(book, accounts={**book.accounts, name: _hashed(name, password, old.admin, old.devices, old.quota)})
 
     _change(edit)
 
@@ -251,6 +256,20 @@ def remove_account(name: str) -> None:
         if name == ADMIN:
             raise AuthError("The admin account cannot be removed. To switch the login off: matchstick web password --remove")
         return replace(book, accounts={k: v for k, v in book.accounts.items() if k != name})
+
+    _change(edit)
+
+
+def set_quota(name: str, quota: Optional[int]) -> None:
+    """Limit the storage the backups of an account's devices may take, in bytes. None lifts the limit."""
+    name = clean_name(name)
+    if quota is not None and (isinstance(quota, bool) or not isinstance(quota, int) or quota <= 0):
+        raise AuthError("A quota is a size greater than zero, or nothing for no limit.")
+
+    def edit(book: Optional[Book]) -> Book:
+        if book is None or name not in book.accounts:
+            raise AuthError(f"There is no account called '{name}'.")
+        return replace(book, accounts={**book.accounts, name: replace(book.accounts[name], quota=quota)})
 
     _change(edit)
 

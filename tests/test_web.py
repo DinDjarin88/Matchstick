@@ -68,7 +68,8 @@ def served(request):
     servers = []
 
     def start(runner=None, discoverer=one_wifi_device, **kw):
-        app = web.WebApp(runner=runner, discoverer=discoverer, scan_interval=kw.pop("scan_interval", 0.1), measure_sizes=False)
+        app = web.WebApp(runner=runner, discoverer=discoverer, scan_interval=kw.pop("scan_interval", 0.1),
+                         measure_sizes=kw.pop("measure_sizes", False))
         server = web.Server("127.0.0.1", 0, app)
         app.start()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -508,7 +509,7 @@ def test_the_right_password_signs_in_and_signing_out_ends_it(served):
 
     assert b"/api/state" in call(url, "/", cookie=cookie)[2]
     shown = seen(url, cookie)
-    assert shown["login"] is True and shown["account"] == {"name": "admin", "admin": True}
+    assert shown["login"] is True and (shown["account"]["name"], shown["account"]["admin"]) == ("admin", True)
     wait_for(lambda: seen(url, cookie)["devices"])
     assert call(url, "/api/backup", {"udid": UDID}, cookie=cookie)[0] == 200
     wait_for(lambda: runner.requests)
@@ -667,7 +668,7 @@ def test_an_account_sees_and_backs_up_only_its_own_devices(served, make_backup, 
 
     as_sam = seen(url, sam)
     assert [d["name"] for d in as_sam["devices"]] == ["Sam's iPhone"] and as_sam["devices"][0]["owner"] is None
-    assert as_sam["accounts"] is None and as_sam["account"] == {"name": "sam", "admin": False}
+    assert as_sam["accounts"] is None and (as_sam["account"]["name"], as_sam["account"]["admin"]) == ("sam", False)
     assert "Kitchen iPad" not in json.dumps(as_sam)
     assert seen(url, kim)["devices"] == []
 
@@ -782,3 +783,164 @@ def test_web_account_commands(monkeypatch, capsys, make_backup, root):
     assert cli.main(["web", "account", "remove", "ghost"]) != 0
     assert cli.main(["web", "account", "remove", "admin"]) != 0
     assert cli.main(["web", "account", "remove", "sam"]) == 0 and webauth.load().get("sam") is None
+
+
+# -- where backups are kept, and how much of it an account may use -----------------------
+
+
+def use_root(monkeypatch, root):
+    """Settings that live in memory for one test, starting at ``root``; returns the holder."""
+    held = {"config": __import__("matchstick").settings.Settings(backup_dir=str(root))}
+    monkeypatch.setattr("matchstick.settings.load", lambda: held["config"])
+    monkeypatch.setattr("matchstick.settings.save", lambda config: held.update(config=config))
+    return held
+
+
+def test_only_an_admin_sees_or_changes_where_backups_are_kept(served, make_backup, root, tmp_path, monkeypatch):
+    held = use_root(monkeypatch, root)
+    make_backup(UDID, "Sam's iPhone")
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    webauth.assign(UDID, "sam")
+    url, app = served()
+    admin, sam = sign_in(url, "correct horse"), sign_in(url, "sams password", "sam")
+    wait_for(lambda: seen(url, sam)["devices"])
+
+    as_admin = seen(url, admin)
+    assert as_admin["backup_dir"] == str(root) and as_admin["free_space"] and as_admin["storage_editable"] is True
+    assert as_admin["devices"][0]["backup"]["path"] == str(root / UDID)
+    as_sam = seen(url, sam)
+    assert as_sam["backup_dir"] is None and as_sam["free_space"] is None and as_sam["storage_editable"] is False
+    assert as_sam["devices"][0]["backup"]["path"] is None and str(root) not in json.dumps(as_sam)
+
+    elsewhere = tmp_path / "bigger drive" / "backups"
+    assert call(url, "/api/storage", {"path": str(elsewhere)}, cookie=sam)[0] == 403
+    assert held["config"].backup_dir == str(root)
+    for bad in ("", "relative/folder"):
+        assert call(url, "/api/storage", {"path": bad}, cookie=admin)[0] == 409
+    blocker = tmp_path / "a file"
+    blocker.write_text("x")
+    assert call(url, "/api/storage", {"path": str(blocker)}, cookie=admin)[0] == 409
+
+    status, _, body = call(url, "/api/storage", {"path": str(elsewhere)}, cookie=admin)
+    assert status == 200 and str(elsewhere) in json.loads(body)["message"] and elsewhere.is_dir()
+    assert held["config"].backup_dir == str(elsewhere) and seen(url, admin)["backup_dir"] == str(elsewhere)
+    assert seen(url, admin)["devices"][0]["backup"] is None  # the old backups are not moved
+
+
+def test_the_storage_location_cannot_change_during_a_backup_or_without_a_login(served, root, tmp_path, monkeypatch):
+    held = use_root(monkeypatch, root)
+    runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete"), hold=True)
+    url, _ = served(runner=runner)
+    assert call(url, "/api/storage", {"path": str(tmp_path / "x")})[0] == 409  # an open page is nobody's admin
+    webauth.set_password("correct horse")
+    admin = sign_in(url, "correct horse")
+    wait_for(lambda: seen(url, admin)["devices"])
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=admin)[0] == 200 and runner.started.wait(5)
+    status, _, body = call(url, "/api/storage", {"path": str(tmp_path / "x")}, cookie=admin)
+    assert status == 409 and b"A backup is running" in body and held["config"].backup_dir == str(root)
+
+
+def test_a_failed_run_does_not_tell_an_ordinary_account_where_backups_are_kept(served, root, monkeypatch):
+    use_root(monkeypatch, root)
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    webauth.assign(UDID, "sam")
+    failure = BackupOutcome(ok=False, title="Backup Folder Not Accessible", message=f"Cannot write {root}/x", details=str(root))
+    url, _ = served(runner=ScriptedRunner(failure))
+    admin, sam = sign_in(url, "correct horse"), sign_in(url, "sams password", "sam")
+    wait_for(lambda: seen(url, sam)["devices"])
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=sam)[0] == 200
+    wait_for(lambda: seen(url, sam)["run"]["active"] is False)
+    told = seen(url, sam)["run"]
+    assert str(root) not in json.dumps(told) and told["message"] == "Cannot write the backup storage/x"
+    assert seen(url, admin)["run"]["details"] == str(root)
+
+
+def test_an_account_at_its_quota_cannot_start_another_backup(served, make_backup, root, monkeypatch):
+    use_root(monkeypatch, root)
+    make_backup(UDID, "Sam's iPhone", payload_bytes=40_000)
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    webauth.assign(UDID, "sam")
+    runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete"))
+    url, _ = served(runner=runner, measure_sizes=True)
+    admin, sam = sign_in(url, "correct horse"), sign_in(url, "sams password", "sam")
+    wait_for(lambda: seen(url, sam)["account"]["used_known"] and seen(url, sam)["devices"])
+    used = seen(url, sam)["account"]["used"]
+    assert used >= 40_000 and seen(url, sam)["account"]["quota"] is None
+
+    def manage(cookie, **body):
+        status, _, raw = call(url, "/api/accounts", body, cookie=cookie)
+        return status, json.loads(raw)
+
+    assert manage(sam, action="quota", name="sam", quota=10**12)[0] == 403  # not your own quota either
+    for bad in (0, -5, "lots", True):
+        assert manage(admin, action="quota", name="sam", quota=bad)[0] == 409
+    assert manage(admin, action="quota", name="ghost", quota=1000)[0] == 409
+    assert manage(admin, action="quota", name="sam", quota=30_000) == (200, {"ok": True, "message": "'sam' may now use 30.0 KB of storage."})
+
+    as_admin = seen(url, admin)
+    assert [(a["name"], a["quota"], a["used"]) for a in as_admin["accounts"]] == [("admin", None, 0), ("sam", 30_000, used)]
+    assert seen(url, sam)["account"]["quota"] == 30_000
+    status, _, body = call(url, "/api/backup", {"udid": UDID}, cookie=sam)
+    assert status == 409 and b"of its 30.0 KB of storage" in body and not runner.requests
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=admin)[0] == 409  # the quota is the account's, whoever asks
+
+    assert manage(admin, action="quota", name="sam", quota=None)[0] == 200 and webauth.load().get("sam").quota is None
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=sam)[0] == 200
+
+
+def test_a_running_backup_is_stopped_when_its_account_really_goes_over_quota(served, make_backup, root, monkeypatch):
+    use_root(monkeypatch, root)
+    folder = make_backup(UDID, "Sam's iPhone", payload_bytes=1_000)
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    webauth.assign(UDID, "sam")
+    webauth.set_quota("sam", 50_000)
+    written = [0]
+    monkeypatch.setattr(web, "QUOTA_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(web, "process_written", lambda pid: written[0])
+    runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete"), hold=True)
+    url, _ = served(runner=runner, measure_sizes=True)
+    sam = sign_in(url, "sams password", "sam")
+    wait_for(lambda: seen(url, sam)["account"]["used_known"] and seen(url, sam)["devices"])
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=sam)[0] == 200 and runner.started.wait(5)
+
+    written[0] = 80_000  # an incremental backup replacing files: much written, nothing more on disk
+    time.sleep(0.4)
+    assert seen(url, sam)["run"]["active"] is True and not runner.cancelled.is_set()
+
+    (folder / "new files").write_bytes(b"x" * 80_000)
+    written[0] = 170_000
+    wait_for(lambda: seen(url, sam)["run"]["active"] is False)
+    stopped = seen(url, sam)["run"]
+    assert runner.cancelled.is_set() and stopped["title"] == "Storage Quota Reached" and stopped["cancelled"] is False
+    assert "storage quota of 50.0 KB" in stopped["message"] and (folder / "new files").exists()  # what was saved is kept
+
+    def refused():
+        status, _, body = call(url, "/api/backup", {"udid": UDID}, cookie=sam)
+        return status == 409 and b"of its 50.0 KB of storage" in body
+
+    wait_for(refused)
+
+
+def test_quotas_are_kept_with_the_account(monkeypatch, capsys):
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    webauth.assign(UDID, "sam")
+    for bad in (0, -1, 1.5, True, "1"):
+        with pytest.raises(webauth.AuthError, match="greater than zero"):
+            webauth.set_quota("sam", bad)
+    with pytest.raises(webauth.AuthError, match="no account"):
+        webauth.set_quota("ghost", 1000)
+    webauth.set_quota("sam", 200 * 10**9)
+    webauth.set_password("sams new password", "sam")  # a new password keeps the quota and the devices
+    sam = webauth.load().get("sam")
+    assert sam.quota == 200 * 10**9 and sam.devices == (UDID,)
+
+    assert cli.main(["web", "account", "quota", "sam", "1.5T"]) == 0 and webauth.load().get("sam").quota == 1500 * 10**9
+    assert "1.5 TB" in capsys.readouterr().out
+    assert cli.main(["web", "account", "list"]) == 0 and "storage quota: 1.5 TB" in capsys.readouterr().out
+    assert cli.main(["web", "account", "quota", "sam", "plenty"]) != 0 and webauth.load().get("sam").quota == 1500 * 10**9
+    assert cli.main(["web", "account", "quota", "sam", "none"]) == 0 and webauth.load().get("sam").quota is None

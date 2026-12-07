@@ -19,14 +19,16 @@ import collections
 import contextlib
 import datetime as dt
 import json
+import os
 import secrets
 import socket
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -43,6 +45,8 @@ RATE_WINDOW = 30.0  # seconds of write samples behind the transfer rate shown
 ETA_MIN_SECONDS = 120.0  # how long the percentage must have been moving before an estimate is shown
 ETA_MIN_PERCENT = 0.5
 MAX_BODY = 64 * 1024
+QUOTA_CHECK_SECONDS = 30.0  # how often a running backup is held against its account's storage quota
+STORAGE = "the backup storage"  # what an account that is not an admin reads in place of the folder's path
 
 Runner = Callable[..., Awaitable[BackupOutcome]]
 Discoverer = Callable[[], Awaitable[device.Discovery]]
@@ -76,6 +80,13 @@ class Run:
     outcome: Optional[BackupOutcome] = None
     finished: Optional[float] = None
     samples: collections.deque = field(default_factory=lambda: collections.deque(maxlen=64))
+    # The account the device belongs to and its storage quota when the run began (None: no limit),
+    # what the account's backups took then, and how much of that was this device's.
+    owner: str = ""
+    quota: Optional[int] = None
+    quota_base: int = 0
+    size_before: int = 0
+    over_quota: bool = False
     _baseline: Optional[int] = None
     _future: Any = None
     # For the estimate: the device's percentage when this connection first reported one, and its
@@ -179,6 +190,26 @@ def process_written(pid: int) -> Optional[int]:
     except (OSError, ValueError):
         pass
     return None
+
+
+def _size(count: int) -> str:
+    """A byte count the way the page writes it (decimal units)."""
+    value, units = float(count), ["B", "KB", "MB", "GB", "TB"]
+    while value >= 1000 and len(units) > 1:
+        value /= 1000
+        units.pop(0)
+    return f"{value:.0f} {units[0]}" if units[0] == "B" or value >= 100 else f"{value:.1f} {units[0]}"
+
+
+def _hide_storage(value: Any, root: str) -> Any:
+    """A copy of a run's details with the backup folder's path taken out, for accounts that may not see it."""
+    if isinstance(value, str):
+        return value.replace(root, STORAGE) if root else value
+    if isinstance(value, list):
+        return [_hide_storage(item, root) for item in value]
+    if isinstance(value, dict):
+        return {key: _hide_storage(item, root) for key, item in value.items()}
+    return value
 
 
 def _iso(stamp: float) -> str:
@@ -294,6 +325,23 @@ class WebApp:
                 discard_incomplete=discard_incomplete, stall_timeout=config.stall_timeout_minutes * 60,
             )
             run = Run(udid=udid, name=name, mode=mode, route=route)
+            book = webauth.load()
+            owner = book.get(book.owner_of(udid)) if book is not None else None
+            if owner is not None and owner.quota:
+                root = config.active_backup_dir
+                on_disk, incomplete, _problem = self._on_disk(root)
+                if discard_incomplete:
+                    incomplete.discard(udid)  # about to be thrown away, so it does not count
+                used, known = self._usage(owner, root, on_disk, incomplete, None)
+                if not known:
+                    return False, f"Still measuring how much storage the account '{owner.name}' uses. Try again in a minute."
+                if used >= owner.quota:
+                    return False, (
+                        f"The account '{owner.name}' has used {_size(used)} of its {_size(owner.quota)} of storage, so "
+                        "no further backup can start. The admin of this server can raise the quota or remove backups."
+                    )
+                mine, _ = self._usage(replace(owner, devices=(udid,)), root, on_disk, incomplete, None)
+                run.owner, run.quota, run.quota_base, run.size_before = owner.name, owner.quota, used, mine
             self.run = run
             run._future = asyncio.run_coroutine_threadsafe(self._run(run, request), self._loop)
         return True, f"Backing up {name}."
@@ -352,15 +400,28 @@ class WebApp:
             with self._lock:
                 run.pid = getattr(process, "pid", None)
 
+        task = asyncio.ensure_future(self._runner(request, on_event, on_stderr=on_stderr, on_process=on_process))
+        watcher = asyncio.ensure_future(self._watch_quota(run, request.root, task)) if run.quota else None
         try:
-            outcome = await self._runner(request, on_event, on_stderr=on_stderr, on_process=on_process)
+            outcome = await task
         except asyncio.CancelledError:
-            outcome = BackupOutcome(ok=False, title="Backup Cancelled", message="Cancelled", cancelled=True, udid=run.udid)
+            if run.over_quota:
+                outcome = BackupOutcome(
+                    ok=False, title="Storage Quota Reached", udid=run.udid,
+                    message=f"The backup was stopped: the account '{run.owner}' reached its storage quota of "
+                            f"{_size(run.quota or 0)}. What was saved is kept. The admin of this server can raise the "
+                            "quota or remove backups.",
+                )
+            else:
+                outcome = BackupOutcome(ok=False, title="Backup Cancelled", message="Cancelled", cancelled=True, udid=run.udid)
         except Exception as exc:  # the runner itself broke, not the backup
             outcome = BackupOutcome(
                 ok=False, title="Backup Failed", message=device.describe_exception(exc)[0],
                 details=f"{type(exc).__name__}: {exc}", udid=run.udid,
             )
+        finally:
+            if watcher is not None:
+                watcher.cancel()
         with self._lock:
             run.outcome = outcome
             run.finished = time.time()
@@ -380,6 +441,40 @@ class WebApp:
                     urgent=not outcome.ok, event="completed" if outcome.ok else "failed", device=run.name, udid=run.udid,
                 )
 
+    async def _watch_quota(self, run: Run, root: Any, task: "asyncio.Future[Any]") -> None:
+        """Stop a running backup once its account's backups really take more than the quota.
+
+        The cheap check is what the account used at the start plus what this run has written. That
+        runs ahead of the truth for an incremental backup, so before stopping anything the folders
+        are measured; when they turn out to be within the quota the estimate is corrected instead.
+        """
+        loop = asyncio.get_running_loop()
+        while not task.done():
+            await asyncio.sleep(QUOTA_CHECK_SECONDS)
+            book = webauth.load()
+            owner = book.get(run.owner) if book is not None else None
+            if owner is None or not owner.quota:
+                return  # the limit was lifted, or the account is gone
+            with self._lock:
+                run.sample_written()
+                estimate = run.quota_base + run.written
+            if estimate <= owner.quota:
+                continue
+
+            def measured(devices: tuple[str, ...] = owner.devices) -> int:
+                folders = [backups.backup_path(device.canonical_udid(udid), root) for udid in devices]
+                return sum(backups.directory_size(folder) for folder in folders if folder.is_dir())
+
+            real = await loop.run_in_executor(None, measured)
+            if real > owner.quota and not task.done():
+                with self._lock:
+                    run.over_quota, run.quota = True, owner.quota
+                    run.note(f"Stopped: the account '{run.owner}' reached its storage quota of {_size(owner.quota)}.")
+                task.cancel()
+                return
+            with self._lock:
+                run.quota_base = real - run.written
+
     # -- what the page shows ------------------------------------------------------------
 
     def _name_for(self, udid: str) -> str:
@@ -398,23 +493,93 @@ class WebApp:
 
     def _size_of(self, info: backups.BackupInfo, busy: bool) -> Optional[int]:
         key = info.last_backup_date.isoformat() if info.last_backup_date else ""
-        cached = self._sizes.get(info.id)
+        return self._folder_size(info.id, info.path, key, busy)
+
+    def _folder_size(self, ident: str, path: Any, key: str, busy: bool) -> Optional[int]:
+        """Bytes under a backup folder, measured once in the background and remembered until ``key`` changes."""
+        cached = self._sizes.get(ident)
         if cached is not None and cached[0] == key:
             return cached[1]
-        if not self._measure_sizes or busy or info.id in self._sizing:
+        if not self._measure_sizes or busy or ident in self._sizing:
             return None
-        self._sizing.add(info.id)
+        self._sizing.add(ident)
 
         def measure() -> None:
             try:
-                size = backups.directory_size(info.path)
+                size = backups.directory_size(path)
                 with self._lock:
-                    self._sizes[info.id] = (key, size)
+                    self._sizes[ident] = (key, size)
             finally:
-                self._sizing.discard(info.id)
+                self._sizing.discard(ident)
 
-        threading.Thread(target=measure, name=f"matchstick-web-size-{info.id[-8:]}", daemon=True).start()
+        threading.Thread(target=measure, name=f"matchstick-web-size-{ident[-8:]}", daemon=True).start()
         return None
+
+    @staticmethod
+    def _on_disk(root: Any) -> tuple[dict[str, backups.BackupInfo], set[str], str]:
+        """Complete backups by device, the names of unfinished folders, and what went wrong looking."""
+        on_disk: dict[str, backups.BackupInfo] = {}
+        problem = ""
+        try:
+            for info in backups.discover(root):
+                on_disk[device.canonical_udid(info.udid or info.id)] = info
+        except backups.BackupError as exc:
+            problem = str(exc)
+        return on_disk, {p.name for p in backups.find_incomplete(root)}, problem
+
+    def _usage(
+        self, account: webauth.Account, root: Any, on_disk: dict[str, backups.BackupInfo], incomplete: set[str],
+        run: Optional[Run],
+    ) -> tuple[int, bool]:
+        """Bytes the backups of an account's devices take, and whether each of them has been measured.
+
+        A backup that is running counts as what it took before plus what has been written since:
+        an upper estimate, since an incremental backup replaces files as well as adding them.
+        """
+        total, known = 0, True
+        for udid in map(device.canonical_udid, account.devices):
+            if run is not None and run.active and device.same_udid(run.udid, udid):
+                total += run.size_before + run.written
+                continue
+            info = on_disk.get(udid)
+            if info is not None:
+                size = self._size_of(info, False)
+            elif udid in incomplete:
+                size = self._folder_size(udid, backups.backup_path(udid, root), "unfinished", False)
+            else:
+                size = 0
+            if size is None:
+                known = False
+            else:
+                total += size
+        return total, known
+
+    def set_storage(self, path: str) -> tuple[bool, str]:
+        """Change where backups are kept. Backups already made stay where they are."""
+        text = str(path or "").strip()
+        if not text:
+            return False, "Give the folder to keep backups in."
+        target = Path(text).expanduser()
+        if not target.is_absolute():
+            return False, "Give the whole path of the folder, starting with /."
+        target = Path(os.path.normpath(target))
+        with self._lock:
+            if self.run is not None and self.run.active:
+                return False, "A backup is running. Change the storage location when it has finished."
+            config = settings.load()
+            old = config.active_backup_dir
+            if target == old:
+                return True, "That is already where backups are kept."
+            ok, reason = backups.validate_backup_directory(target)
+            if not ok:
+                return False, reason or f"{target} cannot be used as the backup folder."
+            config.backup_dir = str(target)
+            settings.save(config)
+            self._sizes.clear()
+        return True, (
+            f"Backups are now kept in {target}. The ones already in {old} stay there and are no longer listed; "
+            "move their folders over if the next backups should continue them."
+        )
 
     def state(self, viewer: Optional[webauth.Account] = None) -> dict[str, Any]:
         """What the page shows. ``viewer`` is the signed-in account; None means the login is off.
@@ -436,14 +601,7 @@ class WebApp:
                 run.sample_written()
             discovery = self.discovery
             visible: dict[str, Device] = {d.udid: d for d in discovery.devices} if discovery else {}
-            on_disk: dict[str, backups.BackupInfo] = {}
-            disk_error = ""
-            try:
-                for info in backups.discover(root):
-                    on_disk[device.canonical_udid(info.udid or info.id)] = info
-            except backups.BackupError as exc:
-                disk_error = str(exc)
-            incomplete = {p.name for p in backups.find_incomplete(root)}
+            on_disk, incomplete, disk_error = self._on_disk(root)
             known = known_devices.load()
             plans = {s.target_udid: s for s in schedule.load()}
             trusted = {t.udid: t for t in device.trusted_devices()}
@@ -499,7 +657,7 @@ class WebApp:
                         "encrypted": info.is_encrypted,
                         "full": info.is_full_backup,
                         "apps": info.app_count,
-                        "path": str(info.path),
+                        "path": str(info.path) if everything else None,
                     },
                     "schedule": None if plan is None else {
                         "enabled": plan.enabled,
@@ -513,35 +671,47 @@ class WebApp:
 
             free = backups.free_space(root)
             shown_run = run if run is not None and mine(run.udid) else None
+            def storage_of(account: webauth.Account) -> dict[str, Any]:
+                used, known = self._usage(account, root, on_disk, incomplete, run)
+                return {"quota": account.quota, "used": used, "used_known": known}
+
             accounts = None
             if book is not None and everything:
                 names = {d["udid"]: d["name"] for d in devices}
                 accounts = [
-                    {"name": a.name, "admin": a.admin,
+                    {"name": a.name, "admin": a.admin, **storage_of(a),
                      "devices": [{"udid": u, "name": names.get(device.canonical_udid(u), f"Device …{u[-8:]}")} for u in a.devices]}
                     for a in sorted(book.accounts.values(), key=lambda a: (a.name != webauth.ADMIN, a.name))
                 ]
+            warning = backups.backup_directory_warning(root) or disk_error or ""
+            if not everything:
+                # Where backups are kept is the admin's business; say only whether it is usable.
+                warning = "The backup storage is not available right now. Tell the admin of this server." if disk_error else ""
+
+            def shown(one: Run) -> dict[str, Any]:
+                return one.to_dict() if everything else _hide_storage(one.to_dict(), str(root))
             return {
                 "version": __version__,
                 "host": socket.gethostname(),
                 "now": _iso(time.time()),
-                "backup_dir": str(root),
-                "backup_dir_warning": backups.backup_directory_warning(root) or disk_error or "",
-                "free_space": free,
+                "backup_dir": str(root) if everything else None,
+                "backup_dir_warning": warning,
+                "free_space": free if everything else None,
+                "storage_editable": viewer is not None and viewer.admin,
                 "devices": devices,
                 "scanning": self.scanning,
                 "scanned": discovery is not None,
                 "scan_error": self.scan_error or (discovery.wifi_error if discovery else ""),
-                "run": shown_run.to_dict() if shown_run is not None else None,
+                "run": shown(shown_run) if shown_run is not None else None,
                 # Somebody else's backup: say only that the server is busy, so the buttons can wait.
                 "busy_elsewhere": run is not None and run.active and shown_run is None,
-                "history": [r.to_dict() for r in self.history if r is not run and mine(r.udid)],
+                "history": [shown(r) for r in self.history if r is not run and mine(r.udid)],
                 "schedule_log": [
                     {"date": e.date, "message": e.message, "ok": e.ok} for e in schedule.read_log()[:15]
                 ] if everything else [],
                 "notify_command": bool(config.notify_command),
                 "login": book is not None,
-                "account": None if viewer is None else {"name": viewer.name, "admin": viewer.admin},
+                "account": None if viewer is None else {"name": viewer.name, "admin": viewer.admin, **storage_of(viewer)},
                 "accounts": accounts,
             }
 
@@ -637,7 +807,7 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
             self._json(HTTPStatus.OK, {"ok": True, "message": "Password changed. Other browsers signed in to this account were signed out."}, extra)
 
         def _manage_accounts(self, viewer: Optional[webauth.Account], data: dict[str, Any]) -> None:
-            """The admin's changes to accounts: add, remove, password, assign, unassign."""
+            """The admin's changes to accounts: add, remove, password, quota, assign, unassign."""
             if viewer is None:
                 self._json(HTTPStatus.CONFLICT, {"error": "The login is off. Switch it on with: matchstick web password"})
                 return
@@ -658,6 +828,13 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
                 elif action == "password":
                     webauth.set_password(str(data.get("password", "")), name)
                     message = f"New password set for '{name}'."
+                elif action == "quota":
+                    quota = data.get("quota")
+                    if quota is not None and (isinstance(quota, bool) or not isinstance(quota, (int, float)) or quota != quota):
+                        raise webauth.AuthError("A quota is a size greater than zero, or nothing for no limit.")
+                    webauth.set_quota(name, None if quota is None else int(quota))
+                    message = (f"'{name}' may now use {_size(int(quota))} of storage." if quota is not None
+                               else f"'{name}' has no storage limit now.")
                 elif action in ("assign", "unassign"):
                     if not device.looks_like_udid(udid):
                         raise webauth.AuthError("That is not a device identifier.")
@@ -760,6 +937,15 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/accounts":
                 self._manage_accounts(viewer, data)
+                return
+            if path == "/api/storage":
+                if viewer is None:
+                    self._json(HTTPStatus.CONFLICT, {"error": "The login is off. Change the folder with: matchstick settings --backup-dir"})
+                elif not viewer.admin:
+                    self._json(HTTPStatus.FORBIDDEN, {"error": "Only an admin can change where backups are kept."})
+                else:
+                    ok, message = app.set_storage(str(data.get("path", "")))
+                    self._json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message" if ok else "error": message})
                 return
             if path == "/api/backup":
                 udid = device.canonical_udid(str(data.get("udid", "")).strip())
@@ -936,12 +1122,15 @@ input[type=text], input[type=password], select { font:inherit; font-size:15px; p
 <h2>Devices <button id="rescan" class="muted" title="Look for devices again">Rescan</button></h2>
 <div id="scan" class="muted"></div>
 <section id="devices"></section>
+<section id="storage">
 <h2>Backup folder</h2>
 <div class="card" id="folder"></div>
+</section>
 <h2>Recent runs</h2>
 <div class="card"><ul class="plain" id="history"></ul></div>
 <section id="account" hidden>
 <h2>Your account</h2>
+<div class="card" id="usage"></div>
 <div class="card" id="me"></div>
 </section>
 <section id="admin" hidden>
@@ -1115,11 +1304,23 @@ function renderHistory() {
 
 // The account forms are only rebuilt when what they show has changed, so that the two-second
 // refresh does not wipe out what somebody is typing.
-let accountsShown = '';
+let accountsShown = '', usageLines = {};
+function usageText(a) {
+  const used = bytes(a.used) + (a.used_known ? '' : ' or more (still measuring)');
+  return a.quota ? 'Storage: ' + used + ' of ' + bytes(a.quota) + ' used' : 'Storage: ' + used + ' used, no limit';
+}
 function renderAccounts() {
-  const shown = JSON.stringify([state.account, state.accounts, state.devices.map((d) => [d.udid, d.name, d.owner])]);
-  if (shown === accountsShown) return;
-  accountsShown = shown;
+  // How much is used changes while a backup runs; it is written into its own lines, below, so
+  // that it does not count as a reason to rebuild the forms.
+  const stable = (a) => a && [a.name, a.admin, a.quota, a.devices];
+  const shown = JSON.stringify([stable(state.account), (state.accounts || []).map(stable), !!state.accounts, state.storage_editable && state.backup_dir,
+    state.devices.map((d) => [d.udid, d.name, d.owner])]);
+  if (shown !== accountsShown) { accountsShown = shown; buildAccounts(); }
+  if (state.account) $('#usage').textContent = usageText(state.account);
+  for (const a of state.accounts || []) if (usageLines[a.name]) usageLines[a.name].textContent = usageText(a);
+}
+function buildAccounts() {
+  usageLines = {};
   $('#account').hidden = !state.account;
   $('#admin').hidden = !state.accounts;
   const me = $('#me'); me.replaceChildren();
@@ -1134,9 +1335,20 @@ function renderAccounts() {
   }
   const box = $('#accounts'); box.replaceChildren();
   if (!state.accounts) return;
+  if (state.storage_editable) {
+    const where = el('input', { type: 'text', value: state.backup_dir, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
+    box.append(el('div', { class: 'card' },
+      el('div', { class: 'name', text: 'Storage location' }),
+      el('div', { class: 'muted', text: 'The folder on this server that every backup goes into. Only admins see it. Backups already made are not moved.' }),
+      el('div', { class: 'fields' }, where, el('button', { onclick: () => {
+        if (confirm('Keep backups in ' + where.value.trim() + ' from now on? The backups already made stay in the old folder and are no longer listed.')) send('/api/storage', { path: where.value.trim() });
+      } }, 'Change location'))));
+  }
   for (const a of state.accounts) {
     const card = el('div', { class: 'card' });
     card.append(el('div', {}, el('span', { class: 'name', text: a.name }), ' ', el('span', { class: 'badge', text: a.admin ? 'admin' : 'account' })));
+    usageLines[a.name] = el('div', { class: 'muted', text: usageText(a) });
+    card.append(usageLines[a.name]);
     const list = el('ul', { class: 'plain' });
     if (!a.devices.length) list.append(el('li', { class: 'muted', text: a.admin ? 'No device of its own. An admin sees every device anyway.' : 'No device yet.' }));
     for (const d of a.devices) list.append(el('li', { class: 'row' }, el('span', { text: d.name }),
@@ -1152,6 +1364,13 @@ function renderAccounts() {
     const password = el('input', { type: 'password', placeholder: 'New password for ' + a.name, autocomplete: 'new-password' });
     const row = el('div', { class: 'fields' }, password,
       el('button', { onclick: () => send('/api/accounts', { action: 'password', name: a.name, password: password.value }) }, 'Set password'));
+    const quota = el('input', { type: 'text', inputmode: 'decimal', placeholder: 'Storage quota in GB (empty: no limit)', value: a.quota ? String(a.quota / 1e9) : null });
+    card.append(el('div', { class: 'fields' }, quota, el('button', { onclick: () => {
+      const typed = quota.value.trim().replace(',', '.');
+      const gb = typed === '' ? null : Number(typed);
+      if (gb !== null && !(gb > 0)) { toast('Give the quota in GB, for example 200. Leave it empty for no limit.'); return; }
+      send('/api/accounts', { action: 'quota', name: a.name, quota: gb === null ? null : Math.round(gb * 1e9) });
+    } }, 'Set quota')));
     if (a.name !== 'admin' && a.name !== state.account.name) row.append(el('button', { class: 'danger', onclick: () => {
       if (confirm('Remove the account ' + a.name + '? Its devices and their backups stay on this server.')) send('/api/accounts', { action: 'remove', name: a.name });
     } }, 'Remove account'));
@@ -1176,8 +1395,9 @@ function render() {
   $('#rescan').disabled = !!(state.scanning || (state.run && state.run.active) || state.busy_elsewhere);
   renderRun(state.run);
   renderDevices(state.devices);
+  $('#storage').hidden = state.backup_dir === null && !state.backup_dir_warning;
   const f = $('#folder'); f.replaceChildren(...[
-    el('div', { text: state.backup_dir }),
+    state.backup_dir === null ? null : el('div', { text: state.backup_dir }),
     el('div', { class: 'muted', text: state.free_space !== null ? bytes(state.free_space) + ' free' : '' }),
     state.backup_dir_warning ? el('div', { class: 'offline', text: state.backup_dir_warning }) : null,
     state.notify_command ? null : el('div', { class: 'muted', style: 'margin-top:6px', text: 'Tip: iOS asks for the passcode before each backup. Set a notify command (matchstick settings --notify-command) so scheduled runs can tell you.' }),

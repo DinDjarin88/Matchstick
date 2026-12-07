@@ -724,6 +724,23 @@ def _web_password(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_size(text: str) -> Optional[int]:
+    """'200G', '1.5T', '500M' or a plain number of bytes; 'none' (or 0) for no limit."""
+    text = text.strip().lower().replace(",", ".")
+    if text in ("none", "off", "unlimited", "0"):
+        return None
+    units = {"k": 10**3, "m": 10**6, "g": 10**9, "t": 10**12}
+    number = text.rstrip("ib") if text.rstrip("ib")[-1:] in units else text.rstrip("b")
+    factor = units.get(number[-1:], 1)
+    try:
+        size = int(float(number[:-1] if number[-1:] in units else number) * factor)
+    except ValueError:
+        size = 0
+    if size <= 0:
+        raise CliError(f"'{text}' is not a size. Write it like 200G, 1.5T or 500M, or 'none' for no limit.")
+    return size
+
+
 def _web_account(args: argparse.Namespace) -> int:
     """Accounts for the web page: who may sign in, and which devices each one sees."""
     action = args.account_action
@@ -735,7 +752,8 @@ def _web_account(args: argparse.Namespace) -> int:
                 print("The login is off, so there are no accounts. Switch it on with: matchstick web password")
                 return 0
             for account in sorted(book.accounts.values(), key=lambda a: (a.name != webauth.ADMIN, a.name)):
-                print(f"{account.name}" + ("  (admin: sees every device, manages accounts)" if account.admin else ""))
+                print(f"{account.name}" + ("  (admin: sees every device, manages accounts)" if account.admin else "")
+                      + (f"  storage quota: {web._size(account.quota)}" if account.quota else ""))
                 for udid in account.devices:
                     print(f"    {names.get(device.canonical_udid(udid)) or 'unknown device'}  {udid}")
                 if not account.devices and not account.admin:
@@ -752,6 +770,12 @@ def _web_account(args: argparse.Namespace) -> int:
             name = webauth.clean_name(args.name)
             webauth.set_password(_read_new_password(args, f"'{name}'"), name)
             print(f"New password set for '{name}'. Whoever was signed in as '{name}' has to sign in again.")
+        elif action == "quota":
+            name, quota = webauth.clean_name(args.name), _parse_size(args.size)
+            webauth.set_quota(name, quota)
+            print(f"The backups of the devices of '{name}' may take up to {web._size(quota)}." if quota
+                  else f"'{name}' has no storage limit now.")
+            print("The web page holds backups to it; backups started from the command line or by a schedule are not checked.")
         else:
             matches = _match(args.device, names)
             if len(matches) > 1:
@@ -995,6 +1019,9 @@ def build_parser() -> argparse.ArgumentParser:
     a = asub.add_parser("password", help="Set a new password for an account")
     a.add_argument("name")
     a.add_argument("--stdin", action="store_true", help="Read the password from standard input (one line) instead of asking")
+    a = asub.add_parser("quota", help="Limit the storage the backups of an account's devices may take")
+    a.add_argument("name")
+    a.add_argument("size", help="Like 200G, 1.5T or 500M; 'none' for no limit")
     a = asub.add_parser("assign", help="Give a device to an account (a device belongs to one account at most)")
     a.add_argument("name")
     a.add_argument("device", help="The device's name or UDID")

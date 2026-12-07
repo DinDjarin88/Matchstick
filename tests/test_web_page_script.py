@@ -117,22 +117,26 @@ def a_device(udid: str, name: str, owner=None, **more) -> dict:
     }
 
 
+USED_NOTHING = {"quota": None, "used": 0, "used_known": True}
+
+
 def a_state(**more) -> dict:
     return {
         "version": "0", "host": "server", "now": "2026-01-01T12:00:00+00:00", "backup_dir": "/backups", "backup_dir_warning": "",
         "free_space": 5_000_000_000, "devices": [], "scanning": False, "scanned": True, "scan_error": "", "run": None,
         "busy_elsewhere": False, "history": [], "schedule_log": [], "notify_command": True, "login": False, "account": None,
-        "accounts": None, **more,
+        "accounts": None, "storage_editable": False, **more,
     }
 
 
 def admin_state() -> dict:
     return a_state(
-        login=True, account={"name": "admin", "admin": True},
+        login=True, account={"name": "admin", "admin": True, **USED_NOTHING}, storage_editable=True,
         devices=[a_device(UDID, "Sam's iPhone", owner="sam"), a_device(OTHER, "Kitchen iPad", owner="")],
         accounts=[
-            {"name": "admin", "admin": True, "devices": []},
-            {"name": "sam", "admin": False, "devices": [{"udid": UDID, "name": "Sam's iPhone"}]},
+            {"name": "admin", "admin": True, "devices": [], **USED_NOTHING},
+            {"name": "sam", "admin": False, "devices": [{"udid": UDID, "name": "Sam's iPhone"}],
+             "quota": 200 * 10**9, "used": 120 * 10**9, "used_known": True},
         ],
     )
 
@@ -174,8 +178,11 @@ def test_the_admin_manages_accounts_from_the_page():
 
 
 def test_an_ordinary_account_sees_its_devices_and_no_account_management():
-    state = a_state(login=True, account={"name": "kim", "admin": False}, busy_elsewhere=True)
+    kim = {"name": "kim", "admin": False, "quota": 50 * 10**9, "used": 20 * 10**9, "used_known": False}
+    state = a_state(login=True, account=kim, busy_elsewhere=True, backup_dir=None, free_space=None)
     page = Page(web.PAGE, state)
+    assert page.hidden("storage") and "/backups" not in page.text("folder")
+    assert page.text("usage") == "Storage: 20.0 GB or more (still measuring) of 50.0 GB used"
     assert "No device belongs to your account yet" in page.text("devices")
     assert "backing up another device" in page.text("scan")
     assert not page.hidden("account") and page.hidden("admin") and "kim" in page.text("me")
@@ -205,3 +212,37 @@ def test_the_sign_in_page_posts_the_name_and_password():
     page.run("answer = { status: 401, ok: false, body: { error: 'Wrong name or password.' } };")
     page.run("byId('login').listeners.submit({ preventDefault: function () {} });")
     assert page.run("byId('problem').textContent") == "Wrong name or password." and page.run("reloaded") is False
+
+
+def test_the_admin_sets_quotas_and_the_storage_location_from_the_page():
+    page = Page(web.PAGE, admin_state())
+    assert not page.hidden("storage") and "/backups" in page.text("folder")
+    listed = page.text("accounts")
+    assert "Storage: 120 GB of 200 GB used" in listed and "Storage: 0 B used, no limit" in listed and "Storage location" in listed
+    assert page.run("find(byId('accounts'), 'input').filter(function (n) { return n.attrs.value === '200'; }).length") == 1
+
+    page.type("accounts", "Storage quota in GB", "350,5", nth=1)  # sam's; a comma is how half the world writes it
+    page.click("accounts", "Set quota", nth=1)
+    assert page.posts() == [["/api/accounts", {"action": "quota", "name": "sam", "quota": 350_500_000_000}]]
+    page.type("accounts", "Storage quota in GB", "", nth=1)
+    page.click("accounts", "Set quota", nth=1)
+    assert page.posts() == [["/api/accounts", {"action": "quota", "name": "sam", "quota": None}]]
+    page.type("accounts", "Storage quota in GB", "lots", nth=1)
+    page.click("accounts", "Set quota", nth=1)
+    assert page.posts() == []  # nonsense is caught on the page
+
+    page.run("find(byId('accounts'), 'input')[0].value = ' /mnt/bigger/backups ';")
+    page.click("accounts", "Change location")
+    assert page.posts() == [["/api/storage", {"path": "/mnt/bigger/backups"}]]
+
+
+def test_usage_updates_without_rebuilding_the_forms():
+    state = admin_state()
+    page = Page(web.PAGE, state)
+    page.type("accounts", "New password for sam", "half typed")
+    state["accounts"][1]["used"] = 130 * 10**9  # a backup is running: the number moves every refresh
+    page.run(f"serverState = {json.dumps(state)};")
+    page.click("devices", "Back up now")  # any action ends with a refresh
+    assert "Storage: 130 GB of 200 GB used" in page.text("accounts")
+    typed = "find(byId('accounts'), 'input').filter(function (n) { return n.value === 'half typed'; }).length"
+    assert page.run(typed) == 1
