@@ -120,16 +120,20 @@ def stale(udid: str, now: Optional[float] = None) -> bool:
     except (OSError, ValueError):
         return True
     layout = store.read_json(path, None)
-    if not isinstance(layout, dict) or not layout.get("complete", True):
-        return True  # the last capture ran out of time: carry on at the next chance
+    if not isinstance(layout, dict) or not layout.get("complete", True) or "snapshot" not in layout:
+        return True  # the last capture ran out of time (or predates snapshots): carry on at the next chance
     return (time.time() if now is None else now) - stamp > MAX_AGE_SECONDS
 
 
 def save(
     udid: str, dock: list[dict[str, Any]], page: list[dict[str, Any]], wallpaper: Optional[bytes], icons: dict[str, bytes],
-    complete: bool = True,
+    complete: bool = True, snapshot: bool = False,
 ) -> None:
-    """Keep one capture. A wallpaper the device would not give leaves the previous one in place."""
+    """Keep one capture. A wallpaper the device would not give leaves the previous one in place.
+
+    ``snapshot`` says the wallpaper is the device's own rendering of the whole home screen, apps
+    included, so nothing is to be drawn over it.
+    """
     folder = _folder(udid)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(folder, 0o700)
@@ -142,7 +146,7 @@ def save(
     def public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [{k: v for k, v in item.items() if k != "bundle"} for item in items]
 
-    _write(folder / "layout.json", json.dumps({"dock": public(dock), "page": public(page), "complete": complete}).encode("utf-8"))
+    _write(folder / "layout.json", json.dumps({"dock": public(dock), "page": public(page), "complete": complete, "snapshot": snapshot}).encode("utf-8"))
 
 
 def load(udid: str) -> Optional[dict[str, Any]]:
@@ -172,7 +176,10 @@ def load(udid: str) -> Optional[dict[str, Any]]:
     wallpaper = folder / "wallpaper.png"
     with contextlib.suppress(OSError):
         stamp = max(stamp, int(wallpaper.stat().st_mtime))
-    return {"stamp": stamp, "wallpaper": wallpaper.exists(), "dock": usable(layout.get("dock")), "page": usable(layout.get("page"))}
+    return {
+        "stamp": stamp, "wallpaper": wallpaper.exists(), "snapshot": bool(layout.get("snapshot")) and wallpaper.exists(),
+        "dock": usable(layout.get("dock")), "page": usable(layout.get("page")),
+    }
 
 
 def picture_file(udid: str, what: str) -> Optional[Path]:

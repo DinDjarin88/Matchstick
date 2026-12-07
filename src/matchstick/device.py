@@ -256,7 +256,7 @@ HOME_SCREEN_TIMEOUT = 12.0
 
 
 async def capture_home_screen(lockdown: Any, udid: str) -> bool:
-    """Ask a trusted device for its wallpaper, dock and first page of apps, and keep them.
+    """Ask a trusted device for a picture of its home screen, and keep it.
 
     Only when `CAPTURE_HOME_SCREEN` is on and the last capture is old. Best effort throughout: a
     device that refuses any part still gets the rest kept. True when something was saved.
@@ -273,27 +273,29 @@ async def capture_home_screen(lockdown: Any, udid: str) -> bool:
     wallpaper: Optional[bytes] = None
     finished = False
 
+    snapshot = False
+
     async def read() -> None:
-        nonlocal dock, page, wallpaper, finished
+        nonlocal dock, page, wallpaper, finished, snapshot
+        # First choice: the device's own rendering of its home screen, wallpaper, apps, widgets and
+        # all. One request, and nothing has to be laid out here.
         with contextlib.suppress(Exception):
             async with SpringBoardServicesService(lockdown) as board:
-                dock, page = homescreen.parse_icon_state(await board.get_icon_state())
-        # The wallpaper on connections of its own: a device whose wallpaper has no stored image
-        # answers the plain request by dropping the connection.
-        for ask in (
-            lambda board: board.get_wallpaper_preview_image("homescreen"),
-            lambda board: board.get_wallpaper_pngdata(),
-        ):
-            if wallpaper:
-                break
+                wallpaper = await board.get_wallpaper_preview_image("homescreen")
+                snapshot = bool(wallpaper)
+        if not snapshot:
+            # Otherwise the bare wallpaper, with the dock and first page of apps to draw over it.
+            # Each on a connection of its own: a device whose wallpaper has no stored image answers
+            # that request by dropping the connection.
             with contextlib.suppress(Exception):
                 async with SpringBoardServicesService(lockdown) as board:
-                    wallpaper = await ask(board)
-        with contextlib.suppress(Exception):
-            async with SpringBoardServicesService(lockdown) as board:
-                for bundle in homescreen.wanted_icons(dock, page, udid):
-                    with contextlib.suppress(Exception):
-                        icons[bundle] = await board.get_icon_pngdata(bundle)
+                    wallpaper = await board.get_wallpaper_pngdata()
+            with contextlib.suppress(Exception):
+                async with SpringBoardServicesService(lockdown) as board:
+                    dock, page = homescreen.parse_icon_state(await board.get_icon_state())
+                    for bundle in homescreen.wanted_icons(dock, page, udid):
+                        with contextlib.suppress(Exception):
+                            icons[bundle] = await board.get_icon_pngdata(bundle)
         finished = True
 
     # Short, because a scan is waiting. What did not fit is fetched by the next scan: icons already
@@ -303,7 +305,7 @@ async def capture_home_screen(lockdown: Any, udid: str) -> bool:
     if not (dock or page or wallpaper):
         return False
     with contextlib.suppress(Exception):
-        homescreen.save(udid, dock, page, wallpaper, icons, complete=finished)
+        homescreen.save(udid, dock, page, wallpaper, icons, complete=finished, snapshot=snapshot)
         return True
     return False
 

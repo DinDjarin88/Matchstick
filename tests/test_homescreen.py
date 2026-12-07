@@ -89,18 +89,32 @@ def test_the_layout_is_read_defensively():
         assert homescreen.parse_icon_state(nonsense) == ([], [])
 
 
-def test_a_capture_is_kept_privately_and_shrunk(board):
+def test_the_devices_own_picture_of_its_home_screen_is_enough(board):
     from PIL import Image
 
+    assert asyncio.run(device.capture_home_screen(object(), UDID)) is True
+    assert board.asked == [] and board.opened == 1  # one request: no layout, no icons to fetch or draw over it
+    shown = homescreen.load(UDID)
+    assert shown["snapshot"] is True and shown["wallpaper"] is True and shown["page"] == [] and shown["dock"] == []
+    folder = paths.state_dir() / "screens" / UDID
+    assert folder.stat().st_mode & 0o777 == 0o700 and (folder / "wallpaper.png").stat().st_mode & 0o777 == 0o600
+    assert max(Image.open(folder / "wallpaper.png").size) == homescreen.WALLPAPER_PIXELS
+    assert not homescreen.stale(UDID)
+
+
+def test_without_that_picture_the_wallpaper_and_apps_are_kept_privately_and_shrunk(board):
+    from PIL import Image
+
+    board.poster_wallpaper = True  # no rendering of the home screen on offer
     assert asyncio.run(device.capture_home_screen(object(), UDID)) is True
     assert board.asked == ["com.apple.mobilephone", "com.apple.mobilesafari", "com.apple.mobilenotes"]  # what is on show, no more
 
     shown = homescreen.load(UDID)
-    assert shown["wallpaper"] is True and [i["name"] for i in shown["page"]] == ["Notes", "Work", "Weather"]
+    assert shown["wallpaper"] is True and shown["snapshot"] is False
+    assert [i["name"] for i in shown["page"]] == ["Notes", "Work", "Weather"]
     assert all(i["icon"] for i in shown["dock"]) and "bundle" not in json.dumps(shown)
     folder = paths.state_dir() / "screens" / UDID
     assert folder.stat().st_mode & 0o777 == 0o700 and (folder / "wallpaper.png").stat().st_mode & 0o777 == 0o600
-    assert max(Image.open(folder / "wallpaper.png").size) == homescreen.WALLPAPER_PIXELS
     assert max(Image.open(homescreen.picture_file(UDID, shown["dock"][0]["icon"])).size) == homescreen.ICON_PIXELS
 
     assert asyncio.run(device.capture_home_screen(object(), UDID)) is False  # fresh: the device is left alone
@@ -132,6 +146,9 @@ def test_a_wallpaper_without_a_preview_falls_back_and_a_slow_device_is_resumed(b
 
 def test_only_known_names_reach_a_file():
     homescreen.save(UDID, [], [], png(), {"com.example.app": png()})
+    old = paths.state_dir() / "screens" / UDID / "layout.json"
+    old.write_text(json.dumps({"dock": [], "page": [], "complete": True}))  # written before snapshots were known
+    assert homescreen.stale(UDID) and homescreen.load(UDID)["snapshot"] is False
     assert homescreen.picture_file(UDID, "wallpaper") is not None
     assert homescreen.picture_file(UDID, homescreen.icon_name("com.example.app")) is not None
     for what in ("layout.json", "../wallpaper", "icons", "", "A" * 40, homescreen.icon_name("com.example.other")):

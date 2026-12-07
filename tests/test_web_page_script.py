@@ -289,7 +289,7 @@ def test_the_drawn_body_follows_the_model_and_takes_the_colour_of_the_case():
 
 def test_the_screen_shows_the_home_screen_the_device_gave():
     icon = "a" * 40
-    screen = {"stamp": 77, "wallpaper": True,
+    screen = {"stamp": 77, "wallpaper": True, "snapshot": False,
               "dock": [{"kind": "app", "name": "Phone", "icon": icon, "w": 1, "h": 1}],
               "page": [{"kind": "app", "name": "Notes", "icon": "b" * 40, "w": 1, "h": 1},
                        {"kind": "app", "name": "No icon yet", "icon": "", "w": 1, "h": 1},
@@ -306,6 +306,15 @@ def test_the_screen_shows_the_home_screen_the_device_gave():
     assert page.run(FRAME + ".attrs['aria-label']") == "iPhone 13, reachable, with its home screen"
 
 
+def test_nothing_is_drawn_over_the_devices_own_picture_of_its_home_screen():
+    screen = {"stamp": 9, "wallpaper": True, "snapshot": True,
+              "dock": [{"kind": "app", "name": "Phone", "icon": "a" * 40, "w": 1, "h": 1}],
+              "page": [{"kind": "app", "name": "Notes", "icon": "b" * 40, "w": 1, "h": 1}]}
+    page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone", screen=screen)]))
+    images = json.loads(page.run("JSON.stringify(find(byId('devices'), 'img').map(function (n) { return n.attrs.src; }))"))
+    assert images == [f"/api/picture/{UDID}/wallpaper?v=9"]  # the picture alone: no icons doubled on top of it
+
+
 def test_a_supplied_picture_of_the_model_replaces_the_drawing():
     page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone", image={"stamp": 5, "screen": None})]))
     assert page.run(FRAME + ".className") == "photo lit"
@@ -313,7 +322,7 @@ def test_a_supplied_picture_of_the_model_replaces_the_drawing():
     assert page.run("find(" + FRAME + ", 'div').length") == 1  # no screen laid over it without knowing where it is
 
     placed = a_device(UDID, "Sam's iPhone", image={"stamp": 5, "screen": [6, 3, 88, 94]},
-                      screen={"stamp": 1, "wallpaper": True, "dock": [], "page": []})
+                      screen={"stamp": 1, "wallpaper": True, "snapshot": True, "dock": [], "page": []})
     page = Page(web.PAGE, a_state(devices=[placed]))
     inset = "find(" + FRAME + ", 'div').filter(function (n) { return /^screen/.test(n.className); })[0]"
     assert page.run(inset + ".style.cssText") == "left:6%;top:3%;width:88%;height:94%"

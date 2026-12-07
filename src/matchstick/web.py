@@ -1160,6 +1160,7 @@ button:disabled { opacity:.45; cursor:default; }
 .lit .screen { background:var(--accent); }
 .button .screen { border-radius:3px; }
 .tablet .screen { border-radius:7px; }
+.has-wall + .cut { display:none; }  /* a real screen picture already shows what is at the top */
 .cut { position:absolute; left:50%; top:10px; width:30px; height:9px; margin-left:-15px; border-radius:5px; background:#000; }
 .notch .cut { top:5px; width:46px; margin-left:-23px; border-radius:0 0 7px 7px; }
 .wall { position:absolute; left:0; top:0; width:100%; height:100%; object-fit:cover; }
@@ -1243,7 +1244,8 @@ function el(tag, attrs, ...kids) {
 }
 // The picture of a device. Its body is drawn here to the model's shape (tablet, home button,
 // notch or island), unless the server has a picture of that model. Its screen shows the device's
-// own home screen as it was when last reachable: wallpaper, dock and the first page of apps.
+// own home screen as it was when last reachable: the device's rendering of it when it gives one,
+// otherwise its wallpaper with the dock and the first page of apps drawn over it.
 function shapeOf(product) {
   const m = /^(iPhone|iPad|iPod)(\d+),(\d+)$/.exec(product || '');
   if (!m) return 'island';
@@ -1261,7 +1263,9 @@ function screenOf(d) {
   const tile = (i) => i.kind === 'app' && i.icon
     ? el('img', { class: 'app', src: at + i.icon, alt: i.name, title: i.name, loading: 'lazy' })
     : el('span', { class: i.kind === 'widget' ? 'app widget w' + i.w + ' h' + i.h : 'app blank', title: i.name || null });
-  if (s && (s.page.length || s.dock.length)) {
+  if (s && s.snapshot) {
+    // The device drew its whole home screen itself: apps, widgets and dock are already in the picture.
+  } else if (s && (s.page.length || s.dock.length)) {
     const apps = el('div', { class: 'apps' }), dock = el('div', { class: 'dock' });
     for (const i of s.page) apps.append(tile(i));
     for (const i of s.dock) dock.append(tile(i));
