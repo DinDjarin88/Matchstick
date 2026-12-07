@@ -648,6 +648,11 @@ class WebApp:
                     "wifi_enabled": seen.wifi_enabled if seen else None,
                     "will_encrypt": seen.will_encrypt if seen else (info.is_encrypted if info else None),
                     "note": seen.error if seen else "",
+                    "product_type": (seen.product_type if seen else "") or (remembered.product_type if remembered else "")
+                    or (info.product_type if info else ""),
+                    # Read when the device was last reachable; battery and free space are as of then.
+                    "details": {**(remembered.details if remembered else {}), **(seen.details if seen else {})},
+                    "last_seen": remembered.last_seen if remembered else "",
                     "busy": busy,
                     "owner": book.owner_of(udid) if book is not None and everything else None,
                     "incomplete": udid in incomplete,
@@ -1097,6 +1102,21 @@ button:disabled { opacity:.45; cursor:default; }
 .stats { display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap:8px; margin-top:8px; }
 .stat b { display:block; font-size:18px; font-weight:600; }
 .stat span { font-size:12px; color:var(--muted); }
+.device { display:flex; gap:16px; align-items:flex-start; }
+.shot { flex:0 0 auto; text-align:center; font-size:12px; }
+.pic { display:block; height:150px; width:auto; margin:0 auto 6px; opacity:.45; }
+.pic.lit { opacity:1; }
+.pic .body { fill:#23262d; stroke:#8a8f99; stroke-width:1.5; }
+.pic .screen { fill:#3a3f4a; }
+.pic.lit .screen { fill:var(--accent); }
+.pic .detail { fill:#555b66; }
+.pic .level { fill:#fff; font:600 22px -apple-system, "Segoe UI", Roboto, sans-serif; }
+.about { flex:1 1 auto; min-width:0; }
+.facts { display:grid; grid-template-columns:repeat(auto-fill, minmax(140px, 1fr)); gap:8px 14px; margin-top:10px; }
+.fact span { display:block; font-size:12px; color:var(--muted); }
+.fact b { font-weight:500; font-size:14px; overflow-wrap:anywhere; }
+.fact.wide { grid-column:1 / -1; }
+@media (max-width:480px) { .device { flex-direction:column; align-items:stretch; } .pic { height:120px; } }
 .toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:var(--ink); color:var(--bg); padding:10px 16px; border-radius:10px; font-size:14px; opacity:0; transition:opacity .3s; pointer-events:none; max-width:90vw; }
 .toast.show { opacity:.95; }
 .offline { color:var(--bad); font-size:13px; }
@@ -1149,11 +1169,72 @@ function el(tag, attrs, ...kids) {
   for (const [k, v] of Object.entries(attrs || {})) {
     if (k === 'class') n.className = v;
     else if (k === 'text') n.textContent = v;
+    else if (k === 'style') n.style.cssText = v;  // through the style object: the page's policy refuses style attributes
     else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
     else if (v !== null && v !== undefined && v !== false) n.setAttribute(k, v === true ? '' : v);
   }
   for (const kid of kids) if (kid !== null && kid !== undefined) n.append(kid);
   return n;
+}
+function svg(tag, attrs, ...kids) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v !== null && v !== undefined) n.setAttribute(k, v);
+  for (const kid of kids) if (kid) n.append(kid);
+  return n;
+}
+// A drawing of the device, not a photograph: its shape follows the model (tablet, home button,
+// notch or island), and it is lit while the device can be reached.
+function shapeOf(product) {
+  const m = /^(iPhone|iPad|iPod)(\d+),(\d+)$/.exec(product || '');
+  if (!m) return 'island';
+  const major = Number(m[2]), minor = Number(m[3]);
+  if (m[1] === 'iPad') return 'tablet';
+  if (m[1] === 'iPod' || major <= 9) return 'button';
+  if (major === 10) return minor === 3 || minor === 6 ? 'notch' : 'button';
+  if ((major === 12 && minor === 8) || (major === 14 && minor === 6)) return 'button';
+  return major <= 14 ? 'notch' : 'island';
+}
+function picture(d) {
+  const shape = shapeOf(d.product_type), lit = d.visible;
+  const tablet = shape === 'tablet', w = tablet ? 150 : 100, h = 200, pad = shape === 'button' ? 26 : 7;
+  const side = tablet ? 9 : 6;
+  const art = svg('svg', { viewBox: '0 0 ' + w + ' ' + h, class: 'pic' + (lit ? ' lit' : ''), role: 'img', 'aria-label': d.model + (lit ? ', reachable' : ', not reachable now') },
+    svg('rect', { x: 1, y: 1, width: w - 2, height: h - 2, rx: tablet ? 12 : 20, class: 'body' }),
+    svg('rect', { x: side, y: pad, width: w - 2 * side, height: h - 2 * pad, rx: shape === 'button' ? 3 : (tablet ? 6 : 15), class: 'screen' }));
+  if (shape === 'button') art.append(svg('circle', { cx: w / 2, cy: h - 13, r: 8, class: 'detail' }), svg('rect', { x: w / 2 - 12, y: 12, width: 24, height: 3, rx: 1.5, class: 'detail' }));
+  if (shape === 'notch') art.append(svg('rect', { x: w / 2 - 22, y: pad - 1, width: 44, height: 11, rx: 5, class: 'body' }));
+  if (shape === 'island') art.append(svg('rect', { x: w / 2 - 15, y: pad + 6, width: 30, height: 9, rx: 4.5, class: 'body' }));
+  const level = Number(d.details.battery);
+  if (lit && d.details.battery !== undefined && level >= 0) {
+    const label = svg('text', { x: w / 2, y: h / 2 + 8, 'text-anchor': 'middle', class: 'level' });
+    label.textContent = level + '%';
+    art.append(label);
+  }
+  return art;
+}
+function facts(d) {
+  const x = d.details, b = d.backup, out = [];
+  const add = (label, value) => { if (value !== undefined && value !== null && value !== '') out.push([label, String(value)]); };
+  add('Model', d.model);
+  add('iOS', d.ios_version ? d.ios_version + (x.build ? ' (' + x.build + ')' : '') : '');
+  add('Capacity', x.capacity ? bytes(Number(x.capacity)) : '');
+  add('Free on device', x.free ? bytes(Number(x.free)) : '');
+  add('Battery', x.battery !== undefined ? x.battery + '%' + (x.charging === 'yes' ? ', charging' : '') : '');
+  add('Serial number', x.serial);
+  add('Model number', x.model_number ? x.model_number + (x.region ? ' ' + x.region : '') : '');
+  add('Identifier', d.product_type);
+  add('IMEI', x.imei);
+  add('Wi-Fi address', x.wifi_mac);
+  add('Bluetooth', x.bluetooth_mac);
+  add('Activation', x.activation);
+  add('Network address', d.address);
+  add('Last seen', d.visible ? 'now' : (d.last_seen ? when(d.last_seen) : ''));
+  add('Last backup', b ? when(b.date) : (d.incomplete ? 'unfinished' : 'none yet'));
+  add('Backup size', b && b.size !== null ? bytes(b.size) : '');
+  add('Backup', b ? (b.encrypted ? 'encrypted' : 'not encrypted') + (b.apps ? ', ' + b.apps + ' apps' : '') : '');
+  add('Account', state.accounts && state.accounts.length > 1 ? (d.owner || 'none') : '');
+  add('UDID', d.udid);
+  return out;
 }
 function bytes(n) {
   if (n === null || n === undefined) return '…';
@@ -1267,16 +1348,20 @@ function renderDevices(devices) {
     if (d.wifi_enabled === false) badges.append(el('span', { class: 'badge warn', text: 'Wi-Fi backups off' }));
     if (d.will_encrypt) badges.append(el('span', { class: 'badge', text: 'encrypted' }));
     if (d.incomplete) badges.append(el('span', { class: 'badge warn', text: 'unfinished backup' }));
-    if (state.accounts && state.accounts.length > 1) badges.append(el('span', { class: 'badge', text: d.owner ? 'account: ' + d.owner : 'no account' }));
-    card.append(el('div', { class: 'row' },
-      el('div', {}, el('div', { class: 'name', text: d.name }),
-        el('div', { class: 'muted', text: [d.model, d.ios_version ? 'iOS ' + d.ios_version : '', d.address].filter(Boolean).join(' · ') })),
-      badges));
+
+    const grid = el('div', { class: 'facts' });
+    for (const [label, value] of facts(d)) grid.append(el('div', { class: 'fact' + (label === 'UDID' ? ' wide' : '') }, el('span', { text: label }), el('b', { text: value })));
+    const info = el('div', { class: 'about' }, el('div', { class: 'row' }, el('div', { class: 'name', text: d.name }), badges), grid);
+    const x = d.details;
+    if (x.capacity && x.free) {
+      const used = Math.max(0, Math.min(100, 100 * (1 - Number(x.free) / Number(x.capacity))));
+      info.append(el('div', { class: 'bar' }, el('div', { style: 'width:' + used.toFixed(1) + '%' })),
+        el('div', { class: 'muted', text: 'Device storage: ' + bytes(Number(x.capacity) - Number(x.free)) + ' used of ' + bytes(Number(x.capacity)) + (d.visible ? '' : ' when last seen') }));
+    }
+    card.append(el('div', { class: 'device' }, el('div', { class: 'shot' }, picture(d), el('div', { class: 'muted', text: d.visible ? 'Connected' : 'Not reachable now' })), info));
     const b = d.backup;
-    card.append(el('div', { class: 'muted', style: 'margin-top:8px', text: b
-      ? 'Last backup ' + when(b.date) + (b.size !== null ? ' · ' + bytes(b.size) : '') + (b.apps ? ' · ' + b.apps + ' apps' : '')
-      : (d.incomplete ? 'A backup was started and did not finish. If it was the first backup of this device, the device sends everything again.'
-        : 'No backup on this computer yet. The first one is a full backup and takes a while.') }));
+    if (!b) card.append(el('div', { class: 'muted', text: d.incomplete ? 'A backup was started and did not finish. If it was the first backup of this device, the device sends everything again.'
+      : 'No backup on this computer yet. The first one is a full backup and takes a while.' }));
     if (d.schedule) card.append(el('div', { class: 'muted', text: (d.schedule.enabled ? 'Scheduled ' + d.schedule.describe + ' · next ' + when(d.schedule.next_run) : 'Schedule off') + (d.schedule.last_result ? ' · last: ' + d.schedule.last_result : '') }));
     if (d.note) card.append(el('div', { class: 'muted', text: d.note }));
     const route = d.visible && d.routes.includes('USB') ? 'auto' : 'wifi';

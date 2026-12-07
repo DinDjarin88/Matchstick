@@ -633,3 +633,40 @@ def test_connections_ride_out_a_short_loss_of_the_link(monkeypatch):
             assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == idle
             assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == interval
             assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == fails
+
+
+def test_what_a_device_says_about_itself_is_read_and_remembered(sandbox):
+    class Talkative:
+        async def get_value(self, domain=None, key=None):
+            if domain == "com.apple.mobile.battery":
+                return {"BatteryCurrentCapacity": 81, "BatteryIsCharging": True}
+            if domain == "com.apple.disk_usage":
+                return {"TotalDiskCapacity": 128_000_000_000, "TotalDataAvailable": 32_000_000_000}
+            raise RuntimeError("not asked for")
+
+    class Silent:
+        async def get_value(self, domain=None, key=None):
+            raise RuntimeError("locked")
+
+    phone = Device(udid=UDID, connection=NETWORK, paired=True)
+    device._fill_from_values(phone, {
+        "DeviceName": "Sam's iPhone", "ProductType": "iPhone14,5", "SerialNumber": "F2LXXXXXXX", "ModelNumber": "MLPG3",
+        "RegionInfo": "X/A", "BuildVersion": "22F76", "WiFiAddress": "aa:bb:cc:dd:ee:ff", "ActivationState": "Activated",
+        "InternationalMobileEquipmentIdentity": "", "UnknownKey": "ignored",
+    })
+    asyncio.run(device._read_extras(Talkative(), phone))
+    assert phone.details == {
+        "serial": "F2LXXXXXXX", "model_number": "MLPG3", "region": "X/A", "build": "22F76", "wifi_mac": "aa:bb:cc:dd:ee:ff",
+        "activation": "Activated", "battery": "81", "charging": "yes", "capacity": "128000000000", "free": "32000000000",
+    }
+
+    known_devices.remember([phone])
+    assert known_devices.load()[UDID].details == phone.details
+
+    later = Device(udid=UDID, connection=NETWORK, paired=True, name="Sam's iPhone", product_type="iPhone14,5")
+    asyncio.run(device._read_extras(Silent(), later))  # a device that will not say: nothing invented, nothing lost
+    assert later.details == {}
+    later.details["battery"] = "40"
+    known_devices.remember([later])
+    kept = known_devices.load()[UDID].details
+    assert kept["serial"] == "F2LXXXXXXX" and kept["capacity"] == "128000000000"

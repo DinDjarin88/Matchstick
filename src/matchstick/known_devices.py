@@ -8,7 +8,7 @@ were paired without a cable.
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import Callable, Iterable, Optional
 
 from matchstick import paths, store
@@ -27,6 +27,9 @@ class KnownDevice:
     static_address: str = ""
     remote_record: str = ""  # identifier of its wireless (RemotePairing) record, when paired without a cable
     last_seen: str = ""
+    # What the device said about itself when it was last reachable (see `Device.details`), kept so
+    # that it can still be shown while the device is away.
+    details: dict = field(default_factory=dict)
 
 
 def split_addresses(text: str) -> list[str]:
@@ -34,7 +37,7 @@ def split_addresses(text: str) -> list[str]:
     return list(dict.fromkeys(part for part in str(text or "").replace(",", " ").split() if part))
 
 
-_TEXT_FIELDS = tuple(f.name for f in fields(KnownDevice) if f.name != "udid")
+_TEXT_FIELDS = tuple(f.name for f in fields(KnownDevice) if f.name not in ("udid", "details"))
 
 
 def _file():
@@ -47,7 +50,11 @@ def load() -> dict[str, KnownDevice]:
     if isinstance(raw, dict):
         for udid, item in raw.items():
             if isinstance(item, dict):
-                known[udid] = KnownDevice(udid=udid, **{k: str(item.get(k) or "") for k in _TEXT_FIELDS})
+                details = item.get("details")
+                known[udid] = KnownDevice(
+                    udid=udid, **{k: str(item.get(k) or "") for k in _TEXT_FIELDS},
+                    details={str(k): str(v) for k, v in details.items()} if isinstance(details, dict) else {},
+                )
     return known
 
 
@@ -92,10 +99,11 @@ def remember(devices: Iterable[Device]) -> None:
                 static_address=previous.static_address,
                 remote_record=previous.remote_record,
                 last_seen=stamp,
+                details={**previous.details, **d.details},
             )
             same = (previous.name, previous.product_type, previous.ios_version, previous.address) == (
                 entry.name, entry.product_type, entry.ios_version, entry.address
-            )
+            ) and bool(previous.details) == bool(entry.details)
             # Refresh the timestamp at most hourly so an idle window does not rewrite the file all day.
             if d.udid not in known or not same or previous.last_seen[:13] != stamp[:13]:
                 known[d.udid] = entry

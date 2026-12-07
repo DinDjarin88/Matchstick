@@ -227,6 +227,47 @@ def _fill_from_values(device: Device, values: dict[str, Any]) -> None:
     device.ios_version = str(values.get("ProductVersion") or device.ios_version or "")
     device.device_class = str(values.get("DeviceClass") or device.device_class or "")
     device.serial = str(values.get("SerialNumber") or device.serial or "")
+    for key, name in _DETAIL_VALUES.items():
+        value = values.get(name)
+        if value not in (None, "", b""):
+            device.details[key] = str(value)
+
+
+# What the device says about itself when it is asked, by the name it goes under in `Device.details`.
+_DETAIL_VALUES = {
+    "serial": "SerialNumber",
+    "model_number": "ModelNumber",
+    "region": "RegionInfo",
+    "build": "BuildVersion",
+    "hardware": "HardwareModel",
+    "chip": "CPUArchitecture",
+    "wifi_mac": "WiFiAddress",
+    "bluetooth_mac": "BluetoothAddress",
+    "imei": "InternationalMobileEquipmentIdentity",
+    "activation": "ActivationState",
+    "colour": "DeviceColor",
+}
+
+
+async def _read_extras(lockdown: Any, device: Device) -> None:
+    """Battery and storage, which the device only tells a computer it trusts. Best effort, and quick."""
+
+    async def read() -> None:
+        with contextlib.suppress(Exception):
+            battery = await lockdown.get_value("com.apple.mobile.battery") or {}
+            if battery.get("BatteryCurrentCapacity") is not None:
+                device.details["battery"] = str(int(battery["BatteryCurrentCapacity"]))
+                device.details["charging"] = "yes" if battery.get("BatteryIsCharging") else "no"
+        with contextlib.suppress(Exception):
+            disk = await lockdown.get_value("com.apple.disk_usage") or {}
+            if disk.get("TotalDiskCapacity"):
+                device.details["capacity"] = str(int(disk["TotalDiskCapacity"]))
+            free = disk.get("TotalDataAvailable", disk.get("AmountDataAvailable"))
+            if free is not None:
+                device.details["free"] = str(int(free))
+
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(read(), timeout=5)
 
 
 async def _read_paired_flags(lockdown: Any, device: Device) -> None:
@@ -234,6 +275,7 @@ async def _read_paired_flags(lockdown: Any, device: Device) -> None:
         device.wifi_enabled = bool(await lockdown.get_enable_wifi_connections())
     with contextlib.suppress(Exception):
         device.will_encrypt = bool(await lockdown.get_value("com.apple.mobile.backup", "WillEncrypt"))
+    await _read_extras(lockdown, device)
 
 
 def _cache_pair_record(udid: str, record: Optional[dict[str, Any]]) -> None:
@@ -322,6 +364,7 @@ async def _scan_mobdev2(timeout: float) -> list[Device]:
                     device.will_encrypt = bool(
                         await asyncio.wait_for(lockdown.get_value("com.apple.mobile.backup", "WillEncrypt"), 5)
                     )
+                await _read_extras(lockdown, device)
                 found.append(device)
             finally:
                 with contextlib.suppress(Exception):
@@ -346,6 +389,7 @@ async def probe_address(udid: str, host: str, timeout: float = 8.0) -> Optional[
             paired=True, wifi_enabled=True, transports=[NETWORK],
         )
         _fill_from_values(device, lockdown.all_values or {})
+        await _read_extras(lockdown, device)
         return device
     finally:
         with contextlib.suppress(Exception):

@@ -77,6 +77,8 @@ class Device:
     will_encrypt: Optional[bool] = None  # backup encryption switched on; None when unknown
     error: str = ""  # why details could not be read, if they could not
     transports: list[str] = field(default_factory=list)  # every route seen in this scan
+    # More about the device, for show: keys from DETAIL_LABELS, values as text. Empty when unread.
+    details: dict[str, str] = field(default_factory=dict)
 
     @property
     def is_wifi(self) -> bool:

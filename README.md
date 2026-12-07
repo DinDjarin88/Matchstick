@@ -158,8 +158,9 @@ matchstick doctor
 
 ### A web page instead of the command line
 
-For a server you reach from a phone, Matchstick can serve a small page: which devices it sees, the
-last backup of each, a button to back up now, live progress (including bytes written while the
+For a server you reach from a phone, Matchstick can serve a small page: which devices it sees (each
+with a drawing of the device and what it reports about itself: model, iOS, storage, battery,
+serial number), the last backup of each, a button to back up now, live progress (including bytes written while the
 device's own percentage still says zero, and a notice when the device is waiting for its
 passcode), a stop button, and recent runs.
 

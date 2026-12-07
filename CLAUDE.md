@@ -56,6 +56,13 @@ Also learned: opening a second service-starting connection from the same host wh
 `_record_phone_log` uses the backup's own lockdown client. `device.steady_heartbeat` answers the
 heartbeat from its own thread so a busy event loop cannot make a reply late.
 
+Device cards on the page (2026-12-07): `device._fill_from_values` and `_read_extras` collect
+`Device.details` (serial, model number, build, battery, capacity, free space and so on), remembered
+in `known_devices` so they show while the device is away. The battery and disk domains
+(`com.apple.mobile.battery`, `com.apple.disk_usage`) and their key names are from memory and have
+NOT been seen answering on hardware yet. The picture is an inline SVG drawn by `picture()` in
+`web.PAGE` from the product identifier's shape; it is not a product photo.
+
 Known and not fixed: the phone-log recorder stops capturing after an in-process restart; the
 page's percentage and bytes written do not reset between attempts, and it does not show the
 passcode request on a second attempt; removing an incomplete backup moves it to

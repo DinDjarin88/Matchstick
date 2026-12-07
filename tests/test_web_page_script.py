@@ -26,7 +26,7 @@ var posts = [], reloaded = false, serverState = null, elements = {}, answer = { 
 function Node(tag) {
   this.tag = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.hidden = false;
   this.textContent = ''; this.className = ''; this.value = ''; this.checked = false; this.disabled = false;
-  this.classList = { add: function () {}, remove: function () {} };
+  this.classList = { add: function () {}, remove: function () {} }; this.style = {};
 }
 Node.prototype.append = function () { for (var i = 0; i < arguments.length; i++) this.children.push(arguments[i]); };
 Node.prototype.replaceChildren = function () { this.children = Array.prototype.slice.call(arguments); };
@@ -41,6 +41,7 @@ var document = {
     if (tag === 'select') Object.defineProperty(node, 'value', { get: function () { return this.children.length ? this.children[0].value : ''; } });
     return node;
   },
+  createElementNS: function (space, tag) { return new Node(tag); },
   querySelector: function (selector) { return byId(selector.replace('#', '')); },
   getElementById: byId,
   addEventListener: function () {},
@@ -111,7 +112,10 @@ def a_device(udid: str, name: str, owner=None, **more) -> dict:
     return {
         "udid": udid, "name": name, "model": "iPhone 13", "ios_version": "18.5", "visible": True, "routes": ["Wi-Fi"],
         "address": "192.168.1.42", "paired": True, "trusted": True, "wifi_enabled": True, "will_encrypt": False, "note": "",
-        "busy": False, "owner": owner, "incomplete": False, "schedule": None,
+        "busy": False, "owner": owner, "incomplete": False, "schedule": None, "product_type": "iPhone14,5",
+        "last_seen": "2026-01-01T11:00:00+00:00",
+        "details": {"serial": "F2LXXXXXXX", "battery": "81", "charging": "yes", "capacity": "128000000000",
+                    "free": "32000000000", "build": "22F76", "model_number": "MLPG3", "region": "X/A"},
         "backup": {"date": "2026-01-01T10:00:00+00:00", "size": 1000, "encrypted": False, "full": True, "apps": 3, "path": "/b"},
         **more,
     }
@@ -152,7 +156,7 @@ def test_the_open_page_draws_devices_and_no_account_sections():
 def test_the_admin_manages_accounts_from_the_page():
     page = Page(web.PAGE, admin_state())
     assert not page.hidden("account") and not page.hidden("admin") and not page.hidden("logout")
-    assert "account: sam" in page.text("devices") and "no account" in page.text("devices")
+    assert "Account sam" in page.text("devices") and "Account none" in page.text("devices")
     listed = page.text("accounts")
     assert "sam" in listed and "Sam's iPhone" in listed and "Add an account" in listed
 
@@ -190,7 +194,7 @@ def test_an_ordinary_account_sees_its_devices_and_no_account_management():
 
     state["devices"] = [a_device(UDID, "Kim's iPhone")]
     page = Page(web.PAGE, state)
-    assert "Kim's iPhone" in page.text("devices") and "account:" not in page.text("devices")
+    assert "Kim's iPhone" in page.text("devices") and "Account" not in page.text("devices")
     assert page.run("find(byId('devices'), 'button', 'Back up now')[0].attrs.disabled") == ""  # waits for the other backup
 
 
@@ -246,3 +250,34 @@ def test_usage_updates_without_rebuilding_the_forms():
     assert "Storage: 130 GB of 200 GB used" in page.text("accounts")
     typed = "find(byId('accounts'), 'input').filter(function (n) { return n.value === 'half typed'; }).length"
     assert page.run(typed) == 1
+
+
+def test_a_device_card_shows_its_picture_and_what_is_known_about_it():
+    page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone")]))
+    card = page.text("devices")
+    for fact in ("Model iPhone 13", "iOS 18.5 (22F76)", "Capacity 128 GB", "Free on device 32.0 GB", "Battery 81%, charging",
+                 "Serial number F2LXXXXXXX", "Model number MLPG3 X/A", "Identifier iPhone14,5", "Last seen now", f"UDID {UDID}",
+                 "Backup size 1.0 KB", "Device storage: 96.0 GB used of 128 GB", "Connected", "81%"):
+        assert fact in card, fact
+    assert page.run("find(byId('devices'), 'svg')[0].attrs['class']") == "pic lit"
+    assert page.run("find(byId('devices'), 'svg')[0].attrs['aria-label']") == "iPhone 13, reachable"
+    assert page.run("find(byId('devices'), 'div').filter(function (n) { return n.style.cssText === 'width:75.0%'; }).length") == 1
+
+    away = a_device(UDID, "Sam's iPhone", visible=False, routes=[], details={}, backup=None, product_type="")
+    page = Page(web.PAGE, a_state(devices=[away]))
+    card = page.text("devices")
+    assert "Not reachable now" in card and "Last backup none yet" in card and "Battery" not in card and "Device storage" not in card
+    assert page.run("find(byId('devices'), 'svg')[0].attrs['class']") == "pic"
+
+
+def test_the_picture_follows_the_model():
+    shapes = {"iPad13,1": "tablet", "iPhone9,3": "button", "iPhone10,1": "button", "iPhone10,3": "notch", "iPhone12,8": "button",
+              "iPhone14,5": "notch", "iPhone14,6": "button", "iPhone15,2": "island", "iPhone17,3": "island", "iPod9,1": "button",
+              "": "island", "Watch6,1": "island"}
+    shape_drawn = (
+        "(function () { var art = find(byId('devices'), 'svg')[0]; if (art.attrs.viewBox === '0 0 150 200') return 'tablet';"
+        " if (find(art, 'circle').length) return 'button'; return find(art, 'rect')[2].attrs.y === 6 ? 'notch' : 'island'; })()"
+    )
+    for product, shape in shapes.items():
+        page = Page(web.PAGE, a_state(devices=[a_device(UDID, "A device", product_type=product, details={})]))
+        assert page.run(shape_drawn) == shape, product
