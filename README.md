@@ -166,14 +166,23 @@ passcode), a stop button, and recent runs.
 ```bash
 phosphor-linux web serve --tailscale          # try it in this terminal; prints the address
 phosphor-linux web install --tailscale        # keep it running in the background, also after a reboot
+phosphor-linux web password                   # make the page ask for a password
 phosphor-linux web status | uninstall
 ```
 
 `--tailscale` binds the page to this computer's [Tailscale](https://tailscale.com) address, so
 only devices on your tailnet can open it. Without it the page listens on `127.0.0.1` only; use
-`--host` to pick another address and `--port` to change the port (default 8787). There is no
-login: anyone who can reach the page can start or stop a backup and see device names, so never
-put it on a public address. For HTTPS and a hostname on a tailnet, `tailscale serve 8787` in front
+`--host` to pick another address and `--port` to change the port (default 8787).
+
+Until you set a password there is no login: anyone who can reach the page can start or stop a
+backup and see device names. `phosphor-linux web password` asks for one (at least 8 characters)
+and switches the login on at once, without a restart; `web password --remove` switches it off.
+A browser stays signed in for 30 days, setting a new password signs every browser out, and after
+five wrong passwords an address has to wait before it may try again. The password is kept only as
+a salted scrypt hash in `~/.config/phosphor/web-auth.json`. The page itself is plain HTTP: a
+tailnet encrypts it for you, but on an ordinary home network the password crosses the network
+unencrypted, so pick one you use nowhere else. With or without a password, never put the page on
+a public address. For HTTPS and a hostname on a tailnet, `tailscale serve 8787` in front
 of it works too (run with `--host 127.0.0.1` then). `web install` writes a systemd user service,
 `phosphor-web.service`; as with the timer, `loginctl enable-linger $USER` keeps it alive while you
 are logged out, and `journalctl --user -u phosphor-web.service` shows its log. A backup started
@@ -252,6 +261,7 @@ phosphor-linux settings [--backup-dir DIR] [--notifications on|off] [--stall-tim
                         [--notify-command COMMAND] [--test-notification]
 phosphor-linux doctor
 phosphor-linux web serve|install [--tailscale] [--host H] [--port P]   a page for phones (see "Running on a server")
+phosphor-linux web password [--remove] [--stdin]                       the password the page asks for
 phosphor-linux web status | uninstall
 ```
 

@@ -2,8 +2,9 @@
 
 Meant for a headless machine reached over a private network such as a tailnet: bind it to that
 network's address (``phosphor-linux web serve --tailscale``) and open it from any device on the
-network. There is no login. Whoever can reach the port can start or cancel a backup and read
-device names, so bind it only to an address that is private to you; never to a public one.
+network. A password can be set (``phosphor-linux web password``, see `webauth`); until one is,
+there is no login and whoever can reach the port can start or cancel a backup and read device
+names. Either way, bind it only to an address that is private to you; never to a public one.
 
 Standard library only (``http.server`` plus an asyncio loop on a thread), so the server has no
 dependency the command line does not already have. The page polls ``/api/state`` every couple of
@@ -29,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
-from phosphor_linux import __version__, backup_job, backups, device, known_devices, notify, schedule, settings
+from phosphor_linux import __version__, backup_job, backups, device, known_devices, notify, schedule, settings, webauth
 from phosphor_linux.backup_job import BackupOutcome, BackupRequest
 from phosphor_linux.models import NETWORK, Device
 
@@ -219,6 +220,7 @@ class WebApp:
         self._sizes: dict[str, tuple[str, int]] = {}
         self._sizing: set[str] = set()
         self._stopping = False
+        self.throttle = webauth.Throttle()
 
     # -- lifecycle --------------------------------------------------------------
 
@@ -509,6 +511,7 @@ class WebApp:
                 "history": [r.to_dict() for r in self.history if r is not run],
                 "schedule_log": [{"date": e.date, "message": e.message, "ok": e.ok} for e in schedule.read_log()[:15]],
                 "notify_command": bool(config.notify_command),
+                "login": webauth.has_password(),
             }
 
 
@@ -541,8 +544,45 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
             if self.command != "HEAD":
                 self.wfile.write(body)
 
-        def _json(self, status: HTTPStatus, data: Any) -> None:
-            self._send(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8")
+        def _json(self, status: HTTPStatus, data: Any, extra: Optional[dict[str, str]] = None) -> None:
+            self._send(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8", extra)
+
+        def _page(self, html: str) -> None:
+            nonce = secrets.token_urlsafe(16)
+            body = html.replace("__NONCE__", nonce).encode("utf-8")
+            csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
+                   "img-src 'self' data:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+            self._send(HTTPStatus.OK, body, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
+
+        def _signed_in(self) -> bool:
+            """True when no password is set, or this browser carries a valid session."""
+            record = webauth.load()
+            if record is None:
+                return True
+            token = webauth.session_from_cookie_header(self.headers.get("Cookie", ""))
+            return bool(token) and webauth.session_valid(record, token)
+
+        def _login(self, data: dict[str, Any]) -> None:
+            record = webauth.load()
+            if record is None:
+                self._json(HTTPStatus.OK, {"ok": True, "message": "No password is set."})
+                return
+            address = str(self.client_address[0])
+            wait = app.throttle.wait_seconds(address)
+            if wait > 0:
+                self._json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"error": f"Too many wrong passwords. Try again in {int(wait) + 1} seconds."},
+                    {"Retry-After": str(int(wait) + 1)},
+                )
+                return
+            if not webauth.password_matches(record, str(data.get("password", ""))):
+                app.throttle.failed(address)
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": "Wrong password."})
+                return
+            app.throttle.succeeded(address)
+            cookie = webauth.session_cookie(webauth.new_session(record))
+            self._json(HTTPStatus.OK, {"ok": True, "message": "Signed in."}, {"Set-Cookie": cookie})
 
         def _same_origin(self) -> bool:
             """Refuse writes a browser sends on behalf of some other site.
@@ -590,18 +630,17 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlsplit(self.path).path
-            if path in ("/", "/index.html"):
-                nonce = secrets.token_urlsafe(16)
-                body = PAGE.replace("__NONCE__", nonce).encode("utf-8")
-                csp = f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:"
-                self._send(HTTPStatus.OK, body, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
+            if path == "/healthz":
+                self._send(HTTPStatus.OK, b"ok\n", "text/plain; charset=utf-8")
+            elif path in ("/", "/index.html"):
+                self._page(PAGE if self._signed_in() else LOGIN_PAGE)
+            elif not self._signed_in():
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first.", "login": True})
             elif path == "/api/state":
                 try:
                     self._json(HTTPStatus.OK, app.state())
                 except Exception as exc:  # keep the page alive; show what went wrong
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
-            elif path == "/healthz":
-                self._send(HTTPStatus.OK, b"ok\n", "text/plain; charset=utf-8")
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
@@ -612,6 +651,15 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
                 return
             data = self._read_json()
             if data is None:
+                return
+            if path == "/api/login":
+                self._login(data)
+                return
+            if path == "/api/logout":
+                self._json(HTTPStatus.OK, {"ok": True, "message": "Signed out."}, {"Set-Cookie": webauth.expired_cookie()})
+                return
+            if not self._signed_in():
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first.", "login": True})
                 return
             if path == "/api/backup":
                 ok, message = app.start_backup(
@@ -772,7 +820,7 @@ ul.plain li:first-child { border-top:0; }
 <main>
 <header>
   <h1>Phosphor <span class="muted" id="host"></span></h1>
-  <span class="muted" id="clock"></span>
+  <span><span class="muted" id="clock"></span> <button id="logout" hidden>Sign out</button></span>
 </header>
 <div id="offline" class="offline" hidden>Not reachable right now. Retrying…</div>
 <section id="run"></section>
@@ -834,6 +882,7 @@ function toast(text) {
 async function post(path, body) {
   try {
     const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    if (r.status === 401) { location.reload(); return; }
     const data = await r.json();
     toast(data.message || data.error || (r.ok ? 'Done' : 'Something went wrong'));
   } catch (e) { toast('Could not reach the server.'); }
@@ -842,9 +891,11 @@ async function post(path, body) {
 async function refresh() {
   try {
     const r = await fetch('/api/state', { cache: 'no-store' });
+    if (r.status === 401) { location.reload(); return; }
     if (!r.ok) throw new Error(r.status);
     state = await r.json(); failures = 0;
     $('#offline').hidden = true;
+    $('#logout').hidden = !state.login;
     render();
   } catch (e) {
     if (++failures >= 2) $('#offline').hidden = false;
@@ -944,10 +995,70 @@ function render() {
 }
 
 $('#rescan').addEventListener('click', () => post('/api/scan'));
+$('#logout').addEventListener('click', async () => {
+  try { await fetch('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch (e) {}
+  location.reload();
+});
 refresh();
 setInterval(refresh, 2000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 })();
+</script>
+</body>
+</html>
+"""
+
+LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Phosphor: sign in</title>
+<style nonce="__NONCE__">
+:root { color-scheme: light dark; --bg:#f6f6f4; --card:#fff; --ink:#1b1b1b; --muted:#6b6b6b; --line:#e3e3df;
+  --accent:#0a6ed1; --bad:#b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#131416; --card:#1d1f22; --ink:#ececec; --muted:#9a9a9a;
+  --line:#2c2f33; --accent:#6ab0ff; --bad:#ff7b72; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 -apple-system, "Segoe UI", Roboto, Inter, sans-serif; }
+main { max-width: 360px; margin: 12vh auto 0; padding: 16px 14px; }
+h1 { font-size:20px; margin:0 0 12px; }
+form { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+label { display:block; font-size:14px; color:var(--muted); margin-bottom:6px; }
+input { font:inherit; width:100%; padding:10px 12px; border-radius:9px; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
+button { font:inherit; font-size:15px; width:100%; margin-top:12px; padding:10px 14px; border-radius:9px; border:1px solid var(--accent);
+  background:var(--accent); color:#fff; cursor:pointer; }
+button:disabled { opacity:.45; cursor:default; }
+#problem { color:var(--bad); font-size:14px; min-height:1.45em; margin:10px 0 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Phosphor</h1>
+<form id="login">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
+  <button id="go" type="submit">Sign in</button>
+  <p id="problem" role="alert"></p>
+</form>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const form = document.getElementById('login'), field = document.getElementById('password');
+const problem = document.getElementById('problem'), go = document.getElementById('go');
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  go.disabled = true; problem.textContent = '';
+  try {
+    const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: field.value }) });
+    if (r.ok) { location.reload(); return; }
+    const data = await r.json();
+    problem.textContent = data.error || 'Could not sign in.';
+  } catch (e) { problem.textContent = 'Could not reach the server.'; }
+  go.disabled = false; field.select();
+});
 </script>
 </body>
 </html>

@@ -99,8 +99,9 @@ phosphor-linux doctor                     # readiness of this machine
 | `queueing.py` | `BackupJobQueue` and `GraceCache`, ported from upstream. |
 | `known_devices.py` | Remembered names, last Wi-Fi address, a hand-set address, and the wireless pairing record per device. |
 | `doctor.py`, `notify.py`, `settings.py`, `paths.py`, `store.py` | Readiness checks, notify-send, settings, XDG paths, locked JSON files. |
-| `web.py` | The page for servers: stdlib `http.server` plus an asyncio thread. `WebApp` holds state (last discovery, the current `Run`, history); `spawn_backup` runs the backup with `on_stderr` (passcode prompt) and `on_process` (bytes written via `/proc/<pid>/io`). `--tailscale` binds to `tailscale ip -4`. Same-origin checks on every POST. `PAGE` is the whole HTML/CSS/JS. |
-| `cli.py` | argparse front end. `backup --json` is the process the window and the scheduler spawn. `web serve|install|status|uninstall`. |
+| `web.py` | The page for servers: stdlib `http.server` plus an asyncio thread. `WebApp` holds state (last discovery, the current `Run`, history); `spawn_backup` runs the backup with `on_stderr` (passcode prompt) and `on_process` (bytes written via `/proc/<pid>/io`). `--tailscale` binds to `tailscale ip -4`. Same-origin checks on every POST. `PAGE` is the whole HTML/CSS/JS; `LOGIN_PAGE` is served in its place until the browser has signed in. |
+| `webauth.py` | The page's optional login: scrypt password hash and cookie-signing secret in `paths.web_auth_file()`, stateless signed session cookies, a per-address `Throttle` on wrong passwords. Read on every request, so `web password` needs no restart. Off while no password is set. |
+| `cli.py` | argparse front end. `backup --json` is the process the window and the scheduler spawn. `web serve|install|password|status|uninstall`. |
 | `gui/` | `main_window.py` (glue), `controller.py` (DeviceMonitor, BackupController over QProcess), one file per page, `backend.py` (real and demo backends), `bridge.py` (asyncio thread to Qt). |
 
 Upstream sources this was ported from, for reference when adding features:

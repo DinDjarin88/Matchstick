@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from phosphor_linux import (
-    __version__, backup_job, backups, device, doctor, known_devices, notify, schedule, settings, systemd, web,
+    __version__, backup_job, backups, device, doctor, known_devices, notify, schedule, settings, systemd, web, webauth,
 )
 from phosphor_linux.backup_job import BackupRequest
 
@@ -678,6 +678,37 @@ def _print_web_status(status: systemd.TimerStatus) -> None:
         print(f"  It stops when you log out. To keep it running: {systemd.linger_command()}")
 
 
+def _web_login_note() -> str:
+    if webauth.has_password():
+        return "Login: on. The page asks for the password set with 'phosphor-linux web password'."
+    return ("Login: off. Anyone who can reach these addresses can start or stop a backup, so keep them to networks "
+            "you trust, or set a password with 'phosphor-linux web password'.")
+
+
+def _web_password(args: argparse.Namespace) -> int:
+    if args.remove:
+        if webauth.clear_password():
+            print("Password removed. The web page no longer asks anyone to sign in.")
+        else:
+            print("No password was set.")
+        return 0
+    if args.stdin:
+        password = sys.stdin.readline().rstrip("\r\n")
+    else:
+        import getpass
+
+        password = getpass.getpass("New password for the web page: ")
+        if getpass.getpass("Again: ") != password:
+            raise CliError("The two passwords are not the same. Nothing was changed.")
+    try:
+        webauth.set_password(password)
+    except webauth.AuthError as exc:
+        raise CliError(str(exc)) from exc
+    print("Password set. The web page now asks for it, and anyone who was signed in has to sign in again.")
+    print("It takes effect straight away; the service does not need a restart.")
+    return 0
+
+
 def cmd_web(args: argparse.Namespace) -> int:
     action = args.action
     if action == "serve":
@@ -688,8 +719,7 @@ def cmd_web(args: argparse.Namespace) -> int:
 
         if any(host in ("0.0.0.0", "::") for host in hosts):
             print("Warning: listening on every address. Anyone who can reach this computer can start a backup.", flush=True)
-        print("No login: anyone who can reach these addresses can start or stop a backup, so keep them to "
-              "networks you trust (a tailnet, your home network). Press Ctrl-C to stop.", flush=True)
+        print(_web_login_note() + " Press Ctrl-C to stop.", flush=True)
         web.serve(hosts, args.port, announce=announce)
         return 0
     if action == "install":
@@ -700,7 +730,10 @@ def cmd_web(args: argparse.Namespace) -> int:
         if status.running:
             for host in hosts:
                 print(f"Open: http://{host}:{args.port}/")
+            print(_web_login_note())
         return 0 if status.running or not status.available else 1
+    if action == "password":
+        return _web_password(args)
     if action == "uninstall":
         _print_web_status(systemd.uninstall_web())
         return 0
@@ -882,6 +915,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "combine it with --tailscale, to listen on several")
         w.add_argument("--port", type=int, default=web.DEFAULT_PORT, help=f"Port (default {web.DEFAULT_PORT})")
         w.add_argument("--tailscale", action="store_true", help="Listen on this computer's Tailscale address")
+    w = wsub.add_parser("password", help="Set the password the web page asks for (or --remove it)")
+    w.add_argument("--remove", action="store_true", help="Remove the password; the page stops asking anyone to sign in")
+    w.add_argument("--stdin", action="store_true", help="Read the new password from standard input (one line) instead of asking")
     wsub.add_parser("uninstall", help="Stop and remove the background web page service")
     wsub.add_parser("status", help="Is the background web page service running?")
     p.set_defaults(func=cmd_web, is_async=False)

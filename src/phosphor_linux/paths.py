@@ -38,6 +38,11 @@ def settings_file() -> Path:
     return config_dir() / "settings.json"
 
 
+def web_auth_file() -> Path:
+    """The web page's password hash and session secret; readable by its owner only."""
+    return config_dir() / "web-auth.json"
+
+
 def schedules_file() -> Path:
     return config_dir() / "schedules.json"
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from phosphor_linux import backup_job, cli, device, schedule, systemd, web
+from phosphor_linux import backup_job, cli, device, paths, schedule, systemd, web, webauth
 from phosphor_linux.backup_job import BackupOutcome
 from phosphor_linux.models import NETWORK, Device
 
@@ -428,3 +428,154 @@ def test_the_page_can_listen_on_several_addresses(monkeypatch):
     assert web.resolve_hosts(None, False) == [web.DEFAULT_HOST]
     args = cli.build_parser().parse_args(["web", "install", "--tailscale", "--host", "192.168.1.10"])
     assert cli._web_arguments(args) == ["--tailscale", "--host", "192.168.1.10"]
+
+
+# -- signing in ----------------------------------------------------------------------
+
+
+def call(url: str, path: str, body: dict | None = None, cookie: str = ""):
+    """A request that also hands back the response headers: (status, headers, body bytes)."""
+    request = urllib.request.Request(url.rstrip("/") + path, method="POST" if body is not None else "GET")
+    if body is not None:
+        request.data = json.dumps(body).encode()
+        request.add_header("Content-Type", "application/json")
+    if cookie:
+        request.add_header("Cookie", cookie)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, dict(response.headers), response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, dict(error.headers), error.read()
+
+
+def sign_in(url: str, password: str) -> str:
+    status, headers, _ = call(url, "/api/login", {"password": password})
+    assert status == 200
+    return headers["Set-Cookie"].split(";")[0]
+
+
+def test_without_a_password_the_page_is_open_and_says_so(served):
+    url, _ = served()
+    assert b"/api/state" in get(url, "/")[2]
+    assert state(url)["login"] is False
+
+
+def test_with_a_password_nothing_is_shown_or_started_before_signing_in(served):
+    webauth.set_password("correct horse")
+    runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete"))
+    url, _ = served(runner=runner)
+
+    status, headers, body = call(url, "/")
+    assert status == 200 and b"Sign in" in body and b"/api/state" not in body and b"Sam's iPhone" not in body
+    assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    status, _, body = call(url, "/api/state")
+    assert status == 401 and b"Sam's iPhone" not in body
+    for path in ("/api/backup", "/api/cancel", "/api/scan"):
+        assert call(url, path, {"udid": UDID})[0] == 401
+    assert not runner.requests
+    assert call(url, "/healthz")[0] == 200  # a monitor can still ask whether it is up
+
+    status, headers, body = call(url, "/api/login", {"password": "wrong horse"})
+    assert status == 401 and "Set-Cookie" not in headers and json.loads(body)["error"] == "Wrong password."
+
+
+def test_the_right_password_signs_in_and_signing_out_ends_it(served):
+    webauth.set_password("correct horse")
+    runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete"))
+    url, _ = served(runner=runner)
+
+    status, headers, _ = call(url, "/api/login", {"password": "correct horse"})
+    flags = headers["Set-Cookie"]
+    assert status == 200 and "HttpOnly" in flags and "SameSite=Strict" in flags and "Path=/" in flags
+    cookie = flags.split(";")[0]
+
+    assert b"/api/state" in call(url, "/", cookie=cookie)[2]
+    status, _, body = call(url, "/api/state", cookie=cookie)
+    assert status == 200 and json.loads(body)["login"] is True
+    wait_for(lambda: json.loads(call(url, "/api/state", cookie=cookie)[2])["devices"])
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=cookie)[0] == 200
+    wait_for(lambda: runner.requests)
+
+    status, headers, _ = call(url, "/api/logout", {})
+    assert status == 200 and "Max-Age=0" in headers["Set-Cookie"]
+
+
+def test_a_session_ends_with_time_tampering_or_a_new_password(served):
+    webauth.set_password("correct horse")
+    record = webauth.load()
+    token = webauth.new_session(record, now=1000.0)
+    assert webauth.session_valid(record, token, now=1000.0 + webauth.SESSION_SECONDS - 1)
+    assert not webauth.session_valid(record, token, now=1000.0 + webauth.SESSION_SECONDS + 1)
+    expires, rest = token.split(".", 1)
+    assert not webauth.session_valid(record, f"{int(expires) + 10**6}.{rest}", now=1000.0)  # a later expiry, old signature
+    for junk in ("", "x", "1.2.3", "é.é.é", "..", "9999999999.aa."):
+        assert not webauth.session_valid(record, junk)
+
+    url, _ = served()
+    cookie = sign_in(url, "correct horse")
+    assert call(url, "/api/state", cookie=cookie)[0] == 200
+    webauth.set_password("another horse")  # no restart: the running page sees it at once
+    assert call(url, "/api/state", cookie=cookie)[0] == 401
+    assert call(url, "/api/login", {"password": "correct horse"})[0] == 401
+    assert call(url, "/api/state", cookie=sign_in(url, "another horse"))[0] == 200
+
+    assert webauth.clear_password() and not webauth.clear_password()
+    assert call(url, "/api/state")[0] == 200
+
+
+def test_guessing_is_slowed_down_per_address(served):
+    now = [0.0]
+    throttle = webauth.Throttle(clock=lambda: now[0])
+    for _ in range(webauth.FREE_ATTEMPTS):
+        assert throttle.wait_seconds("10.0.0.1") == 0
+        throttle.failed("10.0.0.1")
+    assert throttle.wait_seconds("10.0.0.1") == 2.0 and throttle.wait_seconds("10.0.0.2") == 0  # someone else is not locked out
+    now[0] += 2.0
+    assert throttle.wait_seconds("10.0.0.1") == 0
+    for _ in range(20):
+        throttle.failed("10.0.0.1")
+    assert throttle.wait_seconds("10.0.0.1") == webauth.MAX_WAIT_SECONDS
+    now[0] += webauth.FORGET_AFTER_SECONDS + 1
+    assert throttle.wait_seconds("10.0.0.1") == 0
+    throttle.failed("10.0.0.3")
+    throttle.succeeded("10.0.0.3")
+    assert throttle.wait_seconds("10.0.0.3") == 0
+    for n in range(webauth.TRACKED_ADDRESSES + 50):
+        throttle.failed(f"a{n}")
+    assert len(throttle._failures) == webauth.TRACKED_ADDRESSES
+
+    webauth.set_password("correct horse")
+    url, app = served()
+    for _ in range(webauth.FREE_ATTEMPTS):
+        assert call(url, "/api/login", {"password": "nope"})[0] == 401
+    status, headers, body = call(url, "/api/login", {"password": "correct horse"})  # even the right one has to wait
+    assert status == 429 and int(headers["Retry-After"]) >= 1 and b"Try again in" in body
+
+
+def test_the_password_is_stored_hashed_and_private():
+    with pytest.raises(webauth.AuthError, match="at least 8"):
+        webauth.set_password("short")
+    assert not webauth.has_password()
+    webauth.set_password("correct horse")
+    path = paths.web_auth_file()
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert "correct horse" not in path.read_text()
+    record = webauth.load()
+    assert webauth.password_matches(record, "correct horse")
+    assert not webauth.password_matches(record, "correct horsf") and not webauth.password_matches(record, "")
+    assert not webauth.password_matches(record, "x" * (webauth.MAX_PASSWORD_LENGTH + 1))
+    path.write_text("{not json")
+    assert webauth.load() is None  # an unreadable file switches the login off rather than locking the owner out
+
+
+def test_web_password_command_sets_and_removes_it(monkeypatch, capsys):
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("correct horse\n"))
+    assert cli.main(["web", "password", "--stdin"]) == 0
+    assert "Password set" in capsys.readouterr().out and webauth.password_matches(webauth.load(), "correct horse")
+    monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
+    assert cli.main(["web", "password", "--stdin"]) != 0
+    assert "at least 8" in capsys.readouterr().err and webauth.password_matches(webauth.load(), "correct horse")
+    assert cli.main(["web", "password", "--remove"]) == 0 and not webauth.has_password()
+    assert cli.main(["web", "password", "--remove"]) == 0 and "No password was set" in capsys.readouterr().out
