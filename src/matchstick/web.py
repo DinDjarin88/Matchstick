@@ -286,7 +286,7 @@ class WebApp:
             return False, f"Unknown route '{route}'."
         with self._lock:
             if self.run is not None and self.run.active:
-                return False, f"A backup of {self.run.name} is already running. Wait for it or cancel it first."
+                return False, "A backup is already running. Wait for it or cancel it first."
             name = self._name_for(udid)
             config = settings.load()
             request = BackupRequest(
@@ -298,11 +298,13 @@ class WebApp:
             run._future = asyncio.run_coroutine_threadsafe(self._run(run, request), self._loop)
         return True, f"Backing up {name}."
 
-    def cancel(self) -> tuple[bool, str]:
+    def cancel(self, viewer: Optional[webauth.Account] = None) -> tuple[bool, str]:
         with self._lock:
             run = self.run
             if run is None or not run.active or run._future is None:
                 return False, "No backup is running."
+            if viewer is not None and not viewer.may_use(run.udid):
+                return False, "The backup that is running is not of one of your devices."
             run.status = "Stopping…"
             run._future.cancel()
         return True, "Stopping the backup."
@@ -414,7 +416,18 @@ class WebApp:
         threading.Thread(target=measure, name=f"matchstick-web-size-{info.id[-8:]}", daemon=True).start()
         return None
 
-    def state(self) -> dict[str, Any]:
+    def state(self, viewer: Optional[webauth.Account] = None) -> dict[str, Any]:
+        """What the page shows. ``viewer`` is the signed-in account; None means the login is off.
+
+        An account that is not an admin gets only its own devices, and of a backup of somebody
+        else's device only the fact that one is running.
+        """
+        book = webauth.load()
+        everything = viewer is None or viewer.admin
+
+        def mine(udid: str) -> bool:
+            return everything or (viewer is not None and viewer.may_use(udid))
+
         config = settings.load()
         root = config.active_backup_dir
         with self._lock:
@@ -442,6 +455,8 @@ class WebApp:
 
             devices = []
             for udid in udids:
+                if not mine(udid):
+                    continue
                 seen = visible.get(udid)
                 info = on_disk.get(udid)
                 plan = plans.get(udid)
@@ -476,6 +491,7 @@ class WebApp:
                     "will_encrypt": seen.will_encrypt if seen else (info.is_encrypted if info else None),
                     "note": seen.error if seen else "",
                     "busy": busy,
+                    "owner": book.owner_of(udid) if book is not None and everything else None,
                     "incomplete": udid in incomplete,
                     "backup": None if info is None else {
                         "date": info.last_backup_date.isoformat() if info.last_backup_date else None,
@@ -496,6 +512,15 @@ class WebApp:
             devices.sort(key=lambda d: (not d["visible"], d["name"].lower()))
 
             free = backups.free_space(root)
+            shown_run = run if run is not None and mine(run.udid) else None
+            accounts = None
+            if book is not None and everything:
+                names = {d["udid"]: d["name"] for d in devices}
+                accounts = [
+                    {"name": a.name, "admin": a.admin,
+                     "devices": [{"udid": u, "name": names.get(device.canonical_udid(u), f"Device …{u[-8:]}")} for u in a.devices]}
+                    for a in sorted(book.accounts.values(), key=lambda a: (a.name != webauth.ADMIN, a.name))
+                ]
             return {
                 "version": __version__,
                 "host": socket.gethostname(),
@@ -507,11 +532,17 @@ class WebApp:
                 "scanning": self.scanning,
                 "scanned": discovery is not None,
                 "scan_error": self.scan_error or (discovery.wifi_error if discovery else ""),
-                "run": run.to_dict() if run is not None else None,
-                "history": [r.to_dict() for r in self.history if r is not run],
-                "schedule_log": [{"date": e.date, "message": e.message, "ok": e.ok} for e in schedule.read_log()[:15]],
+                "run": shown_run.to_dict() if shown_run is not None else None,
+                # Somebody else's backup: say only that the server is busy, so the buttons can wait.
+                "busy_elsewhere": run is not None and run.active and shown_run is None,
+                "history": [r.to_dict() for r in self.history if r is not run and mine(r.udid)],
+                "schedule_log": [
+                    {"date": e.date, "message": e.message, "ok": e.ok} for e in schedule.read_log()[:15]
+                ] if everything else [],
                 "notify_command": bool(config.notify_command),
-                "login": webauth.has_password(),
+                "login": book is not None,
+                "account": None if viewer is None else {"name": viewer.name, "admin": viewer.admin},
+                "accounts": accounts,
             }
 
 
@@ -554,17 +585,18 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
                    "img-src 'self' data:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
             self._send(HTTPStatus.OK, body, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
 
-        def _signed_in(self) -> bool:
-            """True when no password is set, or this browser carries a valid session."""
-            record = webauth.load()
-            if record is None:
-                return True
+        def _viewer(self) -> tuple[bool, Optional[webauth.Account]]:
+            """(may come in, as which account). With the login off everybody may, as nobody in particular."""
+            book = webauth.load()
+            if book is None:
+                return True, None
             token = webauth.session_from_cookie_header(self.headers.get("Cookie", ""))
-            return bool(token) and webauth.session_valid(record, token)
+            account = webauth.session_account(book, token) if token else None
+            return account is not None, account
 
         def _login(self, data: dict[str, Any]) -> None:
-            record = webauth.load()
-            if record is None:
+            book = webauth.load()
+            if book is None:
                 self._json(HTTPStatus.OK, {"ok": True, "message": "No password is set."})
                 return
             address = str(self.client_address[0])
@@ -576,13 +608,72 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
                     {"Retry-After": str(int(wait) + 1)},
                 )
                 return
-            if not webauth.password_matches(record, str(data.get("password", ""))):
+            account = webauth.check_login(book, str(data.get("username", "")), str(data.get("password", "")))
+            if account is None:
                 app.throttle.failed(address)
-                self._json(HTTPStatus.UNAUTHORIZED, {"error": "Wrong password."})
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": "Wrong name or password."})
                 return
             app.throttle.succeeded(address)
-            cookie = webauth.session_cookie(webauth.new_session(record))
+            cookie = webauth.session_cookie(webauth.new_session(book, account))
             self._json(HTTPStatus.OK, {"ok": True, "message": "Signed in."}, {"Set-Cookie": cookie})
+
+        def _change_own_password(self, viewer: Optional[webauth.Account], data: dict[str, Any]) -> None:
+            if viewer is None:
+                self._json(HTTPStatus.CONFLICT, {"error": "The login is off. Switch it on with: matchstick web password"})
+                return
+            address = str(self.client_address[0])
+            if app.throttle.wait_seconds(address) > 0 or not webauth.password_matches(viewer, str(data.get("current", ""))):
+                app.throttle.failed(address)
+                self._json(HTTPStatus.FORBIDDEN, {"error": "The current password is not right."})
+                return
+            try:
+                webauth.set_password(str(data.get("new", "")), viewer.name)
+            except webauth.AuthError as exc:
+                self._json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            book = webauth.load()
+            account = book.get(viewer.name) if book is not None else None
+            extra = {"Set-Cookie": webauth.session_cookie(webauth.new_session(book, account))} if book and account else None
+            self._json(HTTPStatus.OK, {"ok": True, "message": "Password changed. Other browsers signed in to this account were signed out."}, extra)
+
+        def _manage_accounts(self, viewer: Optional[webauth.Account], data: dict[str, Any]) -> None:
+            """The admin's changes to accounts: add, remove, password, assign, unassign."""
+            if viewer is None:
+                self._json(HTTPStatus.CONFLICT, {"error": "The login is off. Switch it on with: matchstick web password"})
+                return
+            if not viewer.admin:
+                self._json(HTTPStatus.FORBIDDEN, {"error": "Only an admin can change accounts."})
+                return
+            action, name = str(data.get("action", "")), webauth.clean_name(str(data.get("name", "")))
+            udid = device.canonical_udid(str(data.get("udid", "")).strip())
+            try:
+                if action == "add":
+                    webauth.add_account(name, str(data.get("password", "")), admin=bool(data.get("admin", False)))
+                    message = f"Account '{name}' added."
+                elif action == "remove":
+                    if name == viewer.name:
+                        raise webauth.AuthError("You cannot remove the account you are signed in with.")
+                    webauth.remove_account(name)
+                    message = f"Account '{name}' removed."
+                elif action == "password":
+                    webauth.set_password(str(data.get("password", "")), name)
+                    message = f"New password set for '{name}'."
+                elif action in ("assign", "unassign"):
+                    if not device.looks_like_udid(udid):
+                        raise webauth.AuthError("That is not a device identifier.")
+                    if action == "assign":
+                        webauth.assign(udid, name)
+                        message = f"The device now belongs to '{name}'."
+                    else:
+                        webauth.unassign(udid)
+                        message = "The device no longer belongs to an account."
+                else:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "Unknown action."})
+                    return
+            except webauth.AuthError as exc:
+                self._json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            self._json(HTTPStatus.OK, {"ok": True, "message": message})
 
         def _same_origin(self) -> bool:
             """Refuse writes a browser sends on behalf of some other site.
@@ -632,13 +723,15 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
             path = urlsplit(self.path).path
             if path == "/healthz":
                 self._send(HTTPStatus.OK, b"ok\n", "text/plain; charset=utf-8")
-            elif path in ("/", "/index.html"):
-                self._page(PAGE if self._signed_in() else LOGIN_PAGE)
-            elif not self._signed_in():
+                return
+            allowed, viewer = self._viewer()
+            if path in ("/", "/index.html"):
+                self._page(PAGE if allowed else LOGIN_PAGE)
+            elif not allowed:
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first.", "login": True})
             elif path == "/api/state":
                 try:
-                    self._json(HTTPStatus.OK, app.state())
+                    self._json(HTTPStatus.OK, app.state(viewer))
                 except Exception as exc:  # keep the page alive; show what went wrong
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
             else:
@@ -658,18 +751,29 @@ def make_handler(app: WebApp) -> type[BaseHTTPRequestHandler]:
             if path == "/api/logout":
                 self._json(HTTPStatus.OK, {"ok": True, "message": "Signed out."}, {"Set-Cookie": webauth.expired_cookie()})
                 return
-            if not self._signed_in():
+            allowed, viewer = self._viewer()
+            if not allowed:
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first.", "login": True})
                 return
+            if path == "/api/password":
+                self._change_own_password(viewer, data)
+                return
+            if path == "/api/accounts":
+                self._manage_accounts(viewer, data)
+                return
             if path == "/api/backup":
+                udid = device.canonical_udid(str(data.get("udid", "")).strip())
+                if viewer is not None and not viewer.may_use(udid):
+                    self._json(HTTPStatus.FORBIDDEN, {"error": "That device does not belong to your account."})
+                    return
                 ok, message = app.start_backup(
-                    str(data.get("udid", "")),
+                    udid,
                     mode=str(data.get("mode", backup_job.MODE_AUTO)),
                     route=str(data.get("route", device.ROUTE_AUTO)),
                     discard_incomplete=bool(data.get("discard_incomplete", False)),
                 )
             elif path == "/api/cancel":
-                ok, message = app.cancel()
+                ok, message = app.cancel(viewer)
             elif path == "/api/scan":
                 ok, message = app.request_scan()
             else:
@@ -814,6 +918,11 @@ details summary { cursor:pointer; color:var(--muted); font-size:14px; }
 ul.plain { list-style:none; padding:0; margin:0; }
 ul.plain li { padding:8px 0; border-top:1px solid var(--line); font-size:14px; }
 ul.plain li:first-child { border-top:0; }
+input[type=text], input[type=password], select { font:inherit; font-size:15px; padding:8px 10px; border-radius:9px; border:1px solid var(--line);
+  background:var(--bg); color:var(--ink); min-width:0; flex:1 1 140px; }
+.fields { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px; }
+.fields label { font-size:14px; color:var(--muted); }
+#logout { font-size:13px; padding:5px 10px; }
 </style>
 </head>
 <body>
@@ -831,6 +940,14 @@ ul.plain li:first-child { border-top:0; }
 <div class="card" id="folder"></div>
 <h2>Recent runs</h2>
 <div class="card"><ul class="plain" id="history"></ul></div>
+<section id="account" hidden>
+<h2>Your account</h2>
+<div class="card" id="me"></div>
+</section>
+<section id="admin" hidden>
+<h2>Accounts</h2>
+<div id="accounts"></div>
+</section>
 </main>
 <div class="toast" id="toast"></div>
 <script nonce="__NONCE__">
@@ -888,6 +1005,20 @@ async function post(path, body) {
   } catch (e) { toast('Could not reach the server.'); }
   refresh();
 }
+// Like post(), but tells the caller whether it worked, and redraws the account forms afterwards.
+async function send(path, body) {
+  let ok = false;
+  try {
+    const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    if (r.status === 401) { location.reload(); return false; }
+    const data = await r.json();
+    ok = r.ok;
+    toast(data.message || data.error || (r.ok ? 'Done' : 'Something went wrong'));
+  } catch (e) { toast('Could not reach the server.'); }
+  if (ok) accountsShown = '';
+  refresh();
+  return ok;
+}
 async function refresh() {
   try {
     const r = await fetch('/api/state', { cache: 'no-store' });
@@ -929,9 +1060,12 @@ function renderRun(run) {
 
 function renderDevices(devices) {
   const box = $('#devices'); box.replaceChildren();
-  const busy = state.run && state.run.active;
+  const busy = (state.run && state.run.active) || state.busy_elsewhere;
   if (!devices.length) {
-    box.append(el('div', { class: 'card muted', text: state.scanned ? 'No device is known yet. Trust one over a cable or import a pair record (matchstick trust import).' : 'Looking for devices…' }));
+    const none = state.account && !state.account.admin
+      ? 'No device belongs to your account yet. Ask the admin of this server to give you one.'
+      : (state.scanned ? 'No device is known yet. Trust one over a cable or import a pair record (matchstick trust import).' : 'Looking for devices…');
+    box.append(el('div', { class: 'card muted', text: none }));
     return;
   }
   for (const d of devices) {
@@ -944,6 +1078,7 @@ function renderDevices(devices) {
     if (d.wifi_enabled === false) badges.append(el('span', { class: 'badge warn', text: 'Wi-Fi backups off' }));
     if (d.will_encrypt) badges.append(el('span', { class: 'badge', text: 'encrypted' }));
     if (d.incomplete) badges.append(el('span', { class: 'badge warn', text: 'unfinished backup' }));
+    if (state.accounts && state.accounts.length > 1) badges.append(el('span', { class: 'badge', text: d.owner ? 'account: ' + d.owner : 'no account' }));
     card.append(el('div', { class: 'row' },
       el('div', {}, el('div', { class: 'name', text: d.name }),
         el('div', { class: 'muted', text: [d.model, d.ios_version ? 'iOS ' + d.ios_version : '', d.address].filter(Boolean).join(' · ') })),
@@ -978,11 +1113,67 @@ function renderHistory() {
   for (const i of items.slice(0, 20)) list.append(el('li', {}, el('span', { class: 'badge ' + (i.ok ? 'ok' : 'bad'), text: i.ok ? 'ok' : 'failed' }), el('span', { text: i.text }), el('span', { class: 'muted', text: ' · ' + when(i.date) })));
 }
 
+// The account forms are only rebuilt when what they show has changed, so that the two-second
+// refresh does not wipe out what somebody is typing.
+let accountsShown = '';
+function renderAccounts() {
+  const shown = JSON.stringify([state.account, state.accounts, state.devices.map((d) => [d.udid, d.name, d.owner])]);
+  if (shown === accountsShown) return;
+  accountsShown = shown;
+  $('#account').hidden = !state.account;
+  $('#admin').hidden = !state.accounts;
+  const me = $('#me'); me.replaceChildren();
+  if (state.account) {
+    const current = el('input', { type: 'password', placeholder: 'Current password', autocomplete: 'current-password' });
+    const fresh = el('input', { type: 'password', placeholder: 'New password (8 characters or more)', autocomplete: 'new-password' });
+    me.append(
+      el('div', {}, el('span', { class: 'name', text: state.account.name }), ' ', el('span', { class: 'badge', text: state.account.admin ? 'admin' : 'account' })),
+      el('div', { class: 'muted', text: state.account.admin ? 'You see every device and manage the accounts below.' : 'You see and back up the devices the admin has given this account.' }),
+      el('div', { class: 'fields' }, current, fresh,
+        el('button', { onclick: () => send('/api/password', { current: current.value, new: fresh.value }) }, 'Change password')));
+  }
+  const box = $('#accounts'); box.replaceChildren();
+  if (!state.accounts) return;
+  for (const a of state.accounts) {
+    const card = el('div', { class: 'card' });
+    card.append(el('div', {}, el('span', { class: 'name', text: a.name }), ' ', el('span', { class: 'badge', text: a.admin ? 'admin' : 'account' })));
+    const list = el('ul', { class: 'plain' });
+    if (!a.devices.length) list.append(el('li', { class: 'muted', text: a.admin ? 'No device of its own. An admin sees every device anyway.' : 'No device yet.' }));
+    for (const d of a.devices) list.append(el('li', { class: 'row' }, el('span', { text: d.name }),
+      el('button', { onclick: () => send('/api/accounts', { action: 'unassign', udid: d.udid }) }, 'Take away')));
+    card.append(list);
+    const others = state.devices.filter((d) => d.owner !== a.name);
+    if (others.length) {
+      const pick = el('select', {});
+      for (const d of others) pick.append(el('option', { value: d.udid, text: d.name + (d.owner ? ' (now: ' + d.owner + ')' : '') }));
+      card.append(el('div', { class: 'fields' }, pick,
+        el('button', { onclick: () => send('/api/accounts', { action: 'assign', udid: pick.value, name: a.name }) }, 'Give this device')));
+    }
+    const password = el('input', { type: 'password', placeholder: 'New password for ' + a.name, autocomplete: 'new-password' });
+    const row = el('div', { class: 'fields' }, password,
+      el('button', { onclick: () => send('/api/accounts', { action: 'password', name: a.name, password: password.value }) }, 'Set password'));
+    if (a.name !== 'admin' && a.name !== state.account.name) row.append(el('button', { class: 'danger', onclick: () => {
+      if (confirm('Remove the account ' + a.name + '? Its devices and their backups stay on this server.')) send('/api/accounts', { action: 'remove', name: a.name });
+    } }, 'Remove account'));
+    card.append(row);
+    box.append(card);
+  }
+  const name = el('input', { type: 'text', placeholder: 'Name (small letters and digits)', autocomplete: 'off', autocapitalize: 'none' });
+  const password = el('input', { type: 'password', placeholder: 'Password (8 characters or more)', autocomplete: 'new-password' });
+  const admin = el('input', { type: 'checkbox', id: 'new-admin' });
+  box.append(el('div', { class: 'card' },
+    el('div', { class: 'name', text: 'Add an account' }),
+    el('div', { class: 'fields' }, name, password),
+    el('div', { class: 'fields' }, admin, el('label', { for: 'new-admin', text: 'Admin: sees every device and manages accounts' }),
+      el('button', { class: 'primary', onclick: () => send('/api/accounts', { action: 'add', name: name.value, password: password.value, admin: admin.checked }) }, 'Add account'))));
+}
+
 function render() {
   $('#host').textContent = 'on ' + state.host;
   $('#clock').textContent = new Date(state.now).toLocaleTimeString([], { timeStyle: 'short' });
-  $('#scan').textContent = state.scanning ? 'Scanning…' : (state.scan_error ? state.scan_error : (state.run && state.run.active ? 'Scanning is paused while a backup runs.' : ''));
-  $('#rescan').disabled = !!(state.scanning || (state.run && state.run.active));
+  $('#scan').textContent = state.busy_elsewhere ? 'This server is backing up another device. Yours can start when that has finished.'
+    : state.scanning ? 'Scanning…' : (state.scan_error ? state.scan_error : (state.run && state.run.active ? 'Scanning is paused while a backup runs.' : ''));
+  $('#rescan').disabled = !!(state.scanning || (state.run && state.run.active) || state.busy_elsewhere);
   renderRun(state.run);
   renderDevices(state.devices);
   const f = $('#folder'); f.replaceChildren(...[
@@ -992,6 +1183,7 @@ function render() {
     state.notify_command ? null : el('div', { class: 'muted', style: 'margin-top:6px', text: 'Tip: iOS asks for the passcode before each backup. Set a notify command (matchstick settings --notify-command) so scheduled runs can tell you.' }),
   ].filter(Boolean));
   renderHistory();
+  renderAccounts();
 }
 
 $('#rescan').addEventListener('click', () => post('/api/scan'));
@@ -1025,7 +1217,8 @@ body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 -apple-s
 main { max-width: 360px; margin: 12vh auto 0; padding: 16px 14px; }
 h1 { font-size:20px; margin:0 0 12px; }
 form { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
-label { display:block; font-size:14px; color:var(--muted); margin-bottom:6px; }
+label { display:block; font-size:14px; color:var(--muted); margin:10px 0 6px; }
+label:first-child { margin-top:0; }
 input { font:inherit; width:100%; padding:10px 12px; border-radius:9px; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
 button { font:inherit; font-size:15px; width:100%; margin-top:12px; padding:10px 14px; border-radius:9px; border:1px solid var(--accent);
   background:var(--accent); color:#fff; cursor:pointer; }
@@ -1037,6 +1230,8 @@ button:disabled { opacity:.45; cursor:default; }
 <main>
 <h1>Matchstick</h1>
 <form id="login">
+  <label for="username">Name</label>
+  <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="admin">
   <label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
   <button id="go" type="submit">Sign in</button>
@@ -1046,13 +1241,14 @@ button:disabled { opacity:.45; cursor:default; }
 <script nonce="__NONCE__">
 'use strict';
 const form = document.getElementById('login'), field = document.getElementById('password');
+const who = document.getElementById('username');
 const problem = document.getElementById('problem'), go = document.getElementById('go');
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   go.disabled = true; problem.textContent = '';
   try {
     const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: field.value }) });
+      body: JSON.stringify({ username: who.value.trim(), password: field.value }) });
     if (r.ok) { location.reload(); return; }
     const data = await r.json();
     problem.textContent = data.error || 'Could not sign in.';

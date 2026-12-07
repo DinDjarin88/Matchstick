@@ -679,33 +679,96 @@ def _print_web_status(status: systemd.TimerStatus) -> None:
 
 
 def _web_login_note() -> str:
-    if webauth.has_password():
-        return "Login: on. The page asks for the password set with 'matchstick web password'."
+    book = webauth.load()
+    if book is not None:
+        others = len(book.accounts) - 1
+        return ("Login: on. The page asks for a name and password"
+                + (f" ({others} account{'s' if others != 1 else ''} besides admin)." if others > 0 else
+                   "; the name is 'admin' and the password is the one set with 'matchstick web password'."))
     return ("Login: off. Anyone who can reach these addresses can start or stop a backup, so keep them to networks "
             "you trust, or set a password with 'matchstick web password'.")
 
 
+def _read_new_password(args: argparse.Namespace, whose: str) -> str:
+    if args.stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    import getpass
+
+    password = getpass.getpass(f"New password for {whose}: ")
+    if getpass.getpass("Again: ") != password:
+        raise CliError("The two passwords are not the same. Nothing was changed.")
+    return password
+
+
 def _web_password(args: argparse.Namespace) -> int:
     if args.remove:
-        if webauth.clear_password():
+        book = webauth.load()
+        others = sorted(name for name in book.accounts if name != webauth.ADMIN) if book is not None else []
+        if others:
+            raise CliError(
+                "Removing the admin password switches the login off for everyone, and these accounts would be "
+                f"lost: {', '.join(others)}. Remove them first (matchstick web account remove NAME)."
+            )
+        if webauth.clear():
             print("Password removed. The web page no longer asks anyone to sign in.")
         else:
             print("No password was set.")
         return 0
-    if args.stdin:
-        password = sys.stdin.readline().rstrip("\r\n")
-    else:
-        import getpass
-
-        password = getpass.getpass("New password for the web page: ")
-        if getpass.getpass("Again: ") != password:
-            raise CliError("The two passwords are not the same. Nothing was changed.")
+    password = _read_new_password(args, "the web page's admin account")
     try:
         webauth.set_password(password)
     except webauth.AuthError as exc:
         raise CliError(str(exc)) from exc
-    print("Password set. The web page now asks for it, and anyone who was signed in has to sign in again.")
+    print("Password set. Sign in to the web page as 'admin' with it; anyone who was signed in as admin has to sign in again.")
     print("It takes effect straight away; the service does not need a restart.")
+    return 0
+
+
+def _web_account(args: argparse.Namespace) -> int:
+    """Accounts for the web page: who may sign in, and which devices each one sees."""
+    action = args.account_action
+    names = _known_names()
+    try:
+        if action == "list":
+            book = webauth.load()
+            if book is None:
+                print("The login is off, so there are no accounts. Switch it on with: matchstick web password")
+                return 0
+            for account in sorted(book.accounts.values(), key=lambda a: (a.name != webauth.ADMIN, a.name)):
+                print(f"{account.name}" + ("  (admin: sees every device, manages accounts)" if account.admin else ""))
+                for udid in account.devices:
+                    print(f"    {names.get(device.canonical_udid(udid)) or 'unknown device'}  {udid}")
+                if not account.devices and not account.admin:
+                    print("    no device yet (matchstick web account assign NAME DEVICE)")
+            return 0
+        if action == "add":
+            name = webauth.clean_name(args.name)
+            webauth.add_account(name, _read_new_password(args, f"the new account '{name}'"), admin=args.admin)
+            print(f"Account '{name}' added" + (" as an admin." if args.admin else f". Give it a device: matchstick web account assign {name} DEVICE"))
+        elif action == "remove":
+            webauth.remove_account(args.name)
+            print(f"Account '{webauth.clean_name(args.name)}' removed. Its devices and their backups stay on this computer.")
+        elif action == "password":
+            name = webauth.clean_name(args.name)
+            webauth.set_password(_read_new_password(args, f"'{name}'"), name)
+            print(f"New password set for '{name}'. Whoever was signed in as '{name}' has to sign in again.")
+        else:
+            matches = _match(args.device, names)
+            if len(matches) > 1:
+                raise CliError(f"'{args.device}' matches more than one device. Use the full UDID.")
+            udid = device.canonical_udid(matches[0] if matches else args.device)
+            if not device.looks_like_udid(udid):
+                raise CliError(f"No device called '{args.device}' is known here. Give its UDID or name (see: matchstick devices).")
+            shown = names.get(udid) or udid
+            if action == "assign":
+                webauth.assign(udid, args.name)
+                print(f"{shown} now belongs to '{webauth.clean_name(args.name)}'.")
+            elif webauth.unassign(udid):
+                print(f"{shown} no longer belongs to an account. Only admins see it.")
+            else:
+                print(f"{shown} did not belong to an account.")
+    except webauth.AuthError as exc:
+        raise CliError(str(exc)) from exc
     return 0
 
 
@@ -734,6 +797,8 @@ def cmd_web(args: argparse.Namespace) -> int:
         return 0 if status.running or not status.available else 1
     if action == "password":
         return _web_password(args)
+    if action == "account":
+        return _web_account(args)
     if action == "uninstall":
         _print_web_status(systemd.uninstall_web())
         return 0
@@ -915,9 +980,26 @@ def build_parser() -> argparse.ArgumentParser:
                             "combine it with --tailscale, to listen on several")
         w.add_argument("--port", type=int, default=web.DEFAULT_PORT, help=f"Port (default {web.DEFAULT_PORT})")
         w.add_argument("--tailscale", action="store_true", help="Listen on this computer's Tailscale address")
-    w = wsub.add_parser("password", help="Set the password the web page asks for (or --remove it)")
+    w = wsub.add_parser("password", help="Set the admin password, which switches the page's login on (or --remove it)")
     w.add_argument("--remove", action="store_true", help="Remove the password; the page stops asking anyone to sign in")
     w.add_argument("--stdin", action="store_true", help="Read the new password from standard input (one line) instead of asking")
+    w = wsub.add_parser("account", help="More accounts for the web page, each with its own devices")
+    asub = w.add_subparsers(dest="account_action", required=True)
+    asub.add_parser("list", help="The accounts and the devices each one has")
+    a = asub.add_parser("add", help="Add an account")
+    a.add_argument("name")
+    a.add_argument("--admin", action="store_true", help="Make it an admin: sees every device and manages accounts")
+    a.add_argument("--stdin", action="store_true", help="Read the password from standard input (one line) instead of asking")
+    a = asub.add_parser("remove", help="Remove an account (its devices and backups stay)")
+    a.add_argument("name")
+    a = asub.add_parser("password", help="Set a new password for an account")
+    a.add_argument("name")
+    a.add_argument("--stdin", action="store_true", help="Read the password from standard input (one line) instead of asking")
+    a = asub.add_parser("assign", help="Give a device to an account (a device belongs to one account at most)")
+    a.add_argument("name")
+    a.add_argument("device", help="The device's name or UDID")
+    a = asub.add_parser("unassign", help="Take a device away from its account")
+    a.add_argument("device", help="The device's name or UDID")
     wsub.add_parser("uninstall", help="Stop and remove the background web page service")
     wsub.add_parser("status", help="Is the background web page service running?")
     p.set_defaults(func=cmd_web, is_async=False)

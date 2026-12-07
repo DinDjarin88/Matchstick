@@ -448,16 +448,31 @@ def call(url: str, path: str, body: dict | None = None, cookie: str = ""):
         return error.code, dict(error.headers), error.read()
 
 
-def sign_in(url: str, password: str) -> str:
-    status, headers, _ = call(url, "/api/login", {"password": password})
+def sign_in(url: str, password: str, username: str = "") -> str:
+    status, headers, _ = call(url, "/api/login", {"username": username, "password": password})
     assert status == 200
     return headers["Set-Cookie"].split(";")[0]
+
+
+def seen(url: str, cookie: str) -> dict:
+    status, _, body = call(url, "/api/state", cookie=cookie)
+    assert status == 200
+    return json.loads(body)
+
+
+async def two_wifi_devices() -> device.Discovery:
+    found = [
+        Device(udid=UDID, connection=NETWORK, via=device.VIA_MOBDEV2, name="Sam's iPhone", paired=True, transports=[NETWORK]),
+        Device(udid=OTHER, connection=NETWORK, via=device.VIA_MOBDEV2, name="Kitchen iPad", paired=True, transports=[NETWORK]),
+    ]
+    return device.Discovery(devices=found, wifi_scanned=True)
 
 
 def test_without_a_password_the_page_is_open_and_says_so(served):
     url, _ = served()
     assert b"/api/state" in get(url, "/")[2]
-    assert state(url)["login"] is False
+    shown = state(url)
+    assert shown["login"] is False and shown["account"] is None and shown["accounts"] is None
 
 
 def test_with_a_password_nothing_is_shown_or_started_before_signing_in(served):
@@ -470,13 +485,14 @@ def test_with_a_password_nothing_is_shown_or_started_before_signing_in(served):
     assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
     status, _, body = call(url, "/api/state")
     assert status == 401 and b"Sam's iPhone" not in body
-    for path in ("/api/backup", "/api/cancel", "/api/scan"):
+    for path in ("/api/backup", "/api/cancel", "/api/scan", "/api/accounts", "/api/password"):
         assert call(url, path, {"udid": UDID})[0] == 401
     assert not runner.requests
     assert call(url, "/healthz")[0] == 200  # a monitor can still ask whether it is up
 
     status, headers, body = call(url, "/api/login", {"password": "wrong horse"})
-    assert status == 401 and "Set-Cookie" not in headers and json.loads(body)["error"] == "Wrong password."
+    assert status == 401 and "Set-Cookie" not in headers and json.loads(body)["error"] == "Wrong name or password."
+    assert call(url, "/api/login", {"username": "nobody", "password": "correct horse"})[0] == 401
 
 
 def test_the_right_password_signs_in_and_signing_out_ends_it(served):
@@ -484,15 +500,16 @@ def test_the_right_password_signs_in_and_signing_out_ends_it(served):
     runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete"))
     url, _ = served(runner=runner)
 
-    status, headers, _ = call(url, "/api/login", {"password": "correct horse"})
+    status, headers, _ = call(url, "/api/login", {"password": "correct horse"})  # no name means the admin
     flags = headers["Set-Cookie"]
     assert status == 200 and "HttpOnly" in flags and "SameSite=Strict" in flags and "Path=/" in flags
     cookie = flags.split(";")[0]
+    assert sign_in(url, "correct horse", "Admin ")  # names are not case-sensitive
 
     assert b"/api/state" in call(url, "/", cookie=cookie)[2]
-    status, _, body = call(url, "/api/state", cookie=cookie)
-    assert status == 200 and json.loads(body)["login"] is True
-    wait_for(lambda: json.loads(call(url, "/api/state", cookie=cookie)[2])["devices"])
+    shown = seen(url, cookie)
+    assert shown["login"] is True and shown["account"] == {"name": "admin", "admin": True}
+    wait_for(lambda: seen(url, cookie)["devices"])
     assert call(url, "/api/backup", {"udid": UDID}, cookie=cookie)[0] == 200
     wait_for(lambda: runner.requests)
 
@@ -502,24 +519,31 @@ def test_the_right_password_signs_in_and_signing_out_ends_it(served):
 
 def test_a_session_ends_with_time_tampering_or_a_new_password(served):
     webauth.set_password("correct horse")
-    record = webauth.load()
-    token = webauth.new_session(record, now=1000.0)
-    assert webauth.session_valid(record, token, now=1000.0 + webauth.SESSION_SECONDS - 1)
-    assert not webauth.session_valid(record, token, now=1000.0 + webauth.SESSION_SECONDS + 1)
+    webauth.add_account("sam", "sams password")
+    book = webauth.load()
+    admin, sam = book.get("admin"), book.get("sam")
+    token = webauth.new_session(book, admin, now=1000.0)
+    assert webauth.session_account(book, token, now=1000.0 + webauth.SESSION_SECONDS - 1) == admin
+    assert webauth.session_account(book, token, now=1000.0 + webauth.SESSION_SECONDS + 1) is None
     expires, rest = token.split(".", 1)
-    assert not webauth.session_valid(record, f"{int(expires) + 10**6}.{rest}", now=1000.0)  # a later expiry, old signature
-    for junk in ("", "x", "1.2.3", "é.é.é", "..", "9999999999.aa."):
-        assert not webauth.session_valid(record, junk)
+    assert webauth.session_account(book, f"{int(expires) + 10**6}.{rest}", now=1000.0) is None  # a later expiry, old signature
+    sams = webauth.new_session(book, sam, now=1000.0)
+    assert webauth.session_account(book, sams.replace(".sam.", ".admin."), now=1000.0) is None  # no promoting yourself
+    for junk in ("", "x", "1.2.3", "é.é.é.é", "...", "9999999999.admin.aa.", "9999999999.ghost.aa.bb"):
+        assert webauth.session_account(book, junk) is None
 
     url, _ = served()
-    cookie = sign_in(url, "correct horse")
+    cookie, sams_cookie = sign_in(url, "correct horse"), sign_in(url, "sams password", "sam")
     assert call(url, "/api/state", cookie=cookie)[0] == 200
     webauth.set_password("another horse")  # no restart: the running page sees it at once
     assert call(url, "/api/state", cookie=cookie)[0] == 401
+    assert call(url, "/api/state", cookie=sams_cookie)[0] == 200  # only the admin's sessions ended
     assert call(url, "/api/login", {"password": "correct horse"})[0] == 401
     assert call(url, "/api/state", cookie=sign_in(url, "another horse"))[0] == 200
+    webauth.remove_account("sam")
+    assert call(url, "/api/state", cookie=sams_cookie)[0] == 401
 
-    assert webauth.clear_password() and not webauth.clear_password()
+    assert webauth.clear() and not webauth.clear()
     assert call(url, "/api/state")[0] == 200
 
 
@@ -552,30 +576,209 @@ def test_guessing_is_slowed_down_per_address(served):
     assert status == 429 and int(headers["Retry-After"]) >= 1 and b"Try again in" in body
 
 
-def test_the_password_is_stored_hashed_and_private():
+def test_passwords_are_stored_hashed_and_private():
     with pytest.raises(webauth.AuthError, match="at least 8"):
         webauth.set_password("short")
     assert not webauth.has_password()
     webauth.set_password("correct horse")
-    path = paths.web_auth_file()
+    path = paths.web_accounts_file()
     assert path.stat().st_mode & 0o777 == 0o600
     assert "correct horse" not in path.read_text()
-    record = webauth.load()
-    assert webauth.password_matches(record, "correct horse")
-    assert not webauth.password_matches(record, "correct horsf") and not webauth.password_matches(record, "")
-    assert not webauth.password_matches(record, "x" * (webauth.MAX_PASSWORD_LENGTH + 1))
-    path.write_text("{not json")
-    assert webauth.load() is None  # an unreadable file switches the login off rather than locking the owner out
+    admin = webauth.load().get("admin")
+    assert admin.admin and webauth.password_matches(admin, "correct horse")
+    assert not webauth.password_matches(admin, "correct horsf") and not webauth.password_matches(admin, "")
+    assert not webauth.password_matches(admin, "x" * (webauth.MAX_PASSWORD_LENGTH + 1))
 
 
-def test_web_password_command_sets_and_removes_it(monkeypatch, capsys):
+def test_a_damaged_accounts_file_keeps_everyone_out_until_the_admin_password_is_set_again(served):
+    webauth.set_password("correct horse")
+    paths.web_accounts_file().write_text("{not json")
+    url, _ = served()
+    assert webauth.has_password() and call(url, "/api/state")[0] == 401
+    assert call(url, "/api/login", {"password": "correct horse"})[0] == 401
+    webauth.set_password("fresh password")
+    assert call(url, "/api/state", cookie=sign_in(url, "fresh password"))[0] == 200
+
+
+def test_the_single_password_of_an_earlier_version_becomes_the_admin_account():
+    import hashlib
+
+    salt, secret = b"s" * 16, b"k" * 32
+    digest = hashlib.scrypt(b"correct horse", salt=salt, n=2**14, r=8, p=1, dklen=32)
+    old = paths.web_auth_file()
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text(json.dumps({"salt": salt.hex(), "hash": digest.hex(), "n": 2**14, "r": 8, "p": 1, "secret": secret.hex()}))
+
+    book = webauth.load()
+    assert list(book.accounts) == ["admin"] and webauth.check_login(book, "", "correct horse").admin
+    webauth.add_account("sam", "sams password")  # the first change writes the new file and retires the old one
+    assert paths.web_accounts_file().exists() and not old.exists()
+    assert webauth.check_login(webauth.load(), "admin", "correct horse") is not None
+
+
+def test_accounts_have_rules_and_the_admin_account_stays():
+    with pytest.raises(webauth.AuthError, match="admin password first"):
+        webauth.add_account("sam", "sams password")
+    webauth.set_password("correct horse")
+    webauth.add_account("Sam", "sams password")
+    for bad in ("", "has space", "dot.ted", "-dash", "x" * 33):
+        with pytest.raises(webauth.AuthError, match="account name"):
+            webauth.add_account(bad, "some password")
+    with pytest.raises(webauth.AuthError, match="already"):
+        webauth.add_account("sam", "another password")
+    with pytest.raises(webauth.AuthError, match="cannot be removed"):
+        webauth.remove_account("admin")
+    with pytest.raises(webauth.AuthError, match="no account"):
+        webauth.set_password("some password", "ghost")
+    with pytest.raises(webauth.AuthError, match="no account"):
+        webauth.assign(UDID, "ghost")
+
+    webauth.assign(UDID, "sam")
+    webauth.assign(OTHER, "sam")
+    webauth.add_account("kim", "kims password")
+    webauth.assign(UDID.replace("-", ""), "kim")  # one owner at most, however the identifier is written
+    book = webauth.load()
+    assert book.owner_of(UDID) == "kim" and book.owner_of(OTHER) == "sam" and len(book.get("kim").devices) == 1
+    assert book.get("kim").may_use(UDID) and not book.get("sam").may_use(UDID) and book.get("admin").may_use(UDID)
+    assert webauth.unassign(UDID) and not webauth.unassign(UDID)
+    webauth.set_password("sams new password", "sam")
+    assert webauth.load().get("sam").devices == (OTHER,)  # a new password keeps the devices
+    webauth.remove_account("sam")
+    assert webauth.load().owner_of(OTHER) == ""
+
+
+def test_an_account_sees_and_backs_up_only_its_own_devices(served, make_backup, root, monkeypatch):
+    monkeypatch.setattr("matchstick.settings.load", lambda: __import__("matchstick").settings.Settings(backup_dir=str(root)))
+    make_backup(UDID, name="Sam's iPhone")
+    make_backup(OTHER, name="Kitchen iPad")
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    webauth.add_account("kim", "kims password")
+    webauth.assign(UDID, "sam")
+    runner = ScriptedRunner(BackupOutcome(ok=True, title="Backup Complete", message="Backup complete"), hold=True)
+    url, _ = served(runner=runner, discoverer=two_wifi_devices)
+    admin, sam, kim = sign_in(url, "correct horse"), sign_in(url, "sams password", "sam"), sign_in(url, "kims password", "kim")
+    wait_for(lambda: len(seen(url, admin)["devices"]) == 2)
+
+    as_admin = seen(url, admin)
+    assert {d["name"]: d["owner"] for d in as_admin["devices"]} == {"Sam's iPhone": "sam", "Kitchen iPad": ""}
+    assert [a["name"] for a in as_admin["accounts"]] == ["admin", "kim", "sam"]
+    assert as_admin["accounts"][2]["devices"] == [{"udid": UDID, "name": "Sam's iPhone"}]
+
+    as_sam = seen(url, sam)
+    assert [d["name"] for d in as_sam["devices"]] == ["Sam's iPhone"] and as_sam["devices"][0]["owner"] is None
+    assert as_sam["accounts"] is None and as_sam["account"] == {"name": "sam", "admin": False}
+    assert "Kitchen iPad" not in json.dumps(as_sam)
+    assert seen(url, kim)["devices"] == []
+
+    status, _, body = call(url, "/api/backup", {"udid": OTHER}, cookie=sam)
+    assert status == 403 and b"does not belong" in body and not runner.requests
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=kim)[0] == 403
+    assert call(url, "/api/backup", {"udid": UDID}, cookie=sam)[0] == 200
+    assert runner.started.wait(5)
+
+    as_kim = seen(url, kim)  # somebody else's backup: only that the server is busy
+    assert as_kim["run"] is None and as_kim["busy_elsewhere"] is True and "Sam" not in json.dumps(as_kim)
+    assert seen(url, sam)["run"]["name"] == "Sam's iPhone" and seen(url, sam)["busy_elsewhere"] is False
+    status, _, body = call(url, "/api/cancel", {}, cookie=kim)
+    assert status == 409 and b"not of one of your devices" in body and not runner.cancelled.is_set()
+    assert call(url, "/api/cancel", {}, cookie=sam)[0] == 200
+    assert runner.cancelled.wait(5)
+    wait_for(lambda: seen(url, sam)["run"]["active"] is False)
+    after = seen(url, kim)  # the finished run is still nobody else's business
+    assert after["run"] is None and after["busy_elsewhere"] is False and after["history"] == []
+    assert seen(url, admin)["run"]["name"] == "Sam's iPhone"
+
+
+def test_only_an_admin_changes_accounts_from_the_page(served):
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    url, _ = served(discoverer=two_wifi_devices)
+    admin, sam = sign_in(url, "correct horse"), sign_in(url, "sams password", "sam")
+
+    status, _, body = call(url, "/api/accounts", {"action": "add", "name": "kim", "password": "kims password"}, cookie=sam)
+    assert status == 403 and webauth.load().get("kim") is None
+    assert call(url, "/api/accounts", {"action": "assign", "udid": UDID, "name": "sam"}, cookie=sam)[0] == 403
+
+    def manage(**body):
+        status, _, raw = call(url, "/api/accounts", body, cookie=admin)
+        return status, json.loads(raw)
+
+    assert manage(action="add", name="kim", password="kims password")[0] == 200
+    assert manage(action="add", name="kim", password="kims password") == (409, {"error": "There is already an account called 'kim'."})
+    assert manage(action="add", name="lee", password="short")[0] == 409
+    assert manage(action="assign", udid=UDID, name="kim")[0] == 200 and webauth.load().owner_of(UDID) == "kim"
+    assert manage(action="assign", udid="not a device", name="kim")[0] == 409
+    assert manage(action="unassign", udid=UDID)[0] == 200 and webauth.load().owner_of(UDID) == ""
+    assert manage(action="password", name="kim", password="kims new password")[0] == 200
+    assert call(url, "/api/state", cookie=sign_in(url, "kims new password", "kim"))[0] == 200
+    assert manage(action="remove", name="admin")[0] == 409 and manage(action="nonsense")[0] == 400
+    assert manage(action="remove", name="kim")[0] == 200 and webauth.load().get("kim") is None
+
+    assert manage(action="add", name="boss", password="boss password", admin=True)[0] == 200
+    boss = sign_in(url, "boss password", "boss")
+    assert seen(url, boss)["accounts"] is not None
+    assert call(url, "/api/accounts", {"action": "remove", "name": "boss"}, cookie=boss)[0] == 409  # not yourself
+
+
+def test_anyone_signed_in_can_change_their_own_password(served):
+    webauth.set_password("correct horse")
+    webauth.add_account("sam", "sams password")
+    url, _ = served()
+    sam = sign_in(url, "sams password", "sam")
+
+    status, _, body = call(url, "/api/password", {"current": "wrong", "new": "sams new password"}, cookie=sam)
+    assert status == 403 and call(url, "/api/state", cookie=sam)[0] == 200
+    assert call(url, "/api/password", {"current": "sams password", "new": "short"}, cookie=sam)[0] == 409
+    status, headers, _ = call(url, "/api/password", {"current": "sams password", "new": "sams new password"}, cookie=sam)
+    assert status == 200
+    assert call(url, "/api/state", cookie=sam)[0] == 401  # the old session ended...
+    assert call(url, "/api/state", cookie=headers["Set-Cookie"].split(";")[0])[0] == 200  # ...this browser got a new one
+    assert sign_in(url, "sams new password", "sam") and call(url, "/api/login", {"username": "sam", "password": "sams password"})[0] == 401
+
+
+def test_web_password_command_sets_and_removes_the_admin_password(monkeypatch, capsys):
     import io
 
     monkeypatch.setattr("sys.stdin", io.StringIO("correct horse\n"))
     assert cli.main(["web", "password", "--stdin"]) == 0
-    assert "Password set" in capsys.readouterr().out and webauth.password_matches(webauth.load(), "correct horse")
+    assert "Password set" in capsys.readouterr().out and webauth.check_login(webauth.load(), "admin", "correct horse")
     monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
     assert cli.main(["web", "password", "--stdin"]) != 0
-    assert "at least 8" in capsys.readouterr().err and webauth.password_matches(webauth.load(), "correct horse")
+    assert "at least 8" in capsys.readouterr().err and webauth.check_login(webauth.load(), "admin", "correct horse")
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("sams password\n"))
+    assert cli.main(["web", "account", "add", "sam", "--stdin"]) == 0
+    assert cli.main(["web", "password", "--remove"]) != 0  # other accounts exist: say so, remove nothing
+    assert "sam" in capsys.readouterr().err and webauth.load().get("sam") is not None
+    assert cli.main(["web", "account", "remove", "sam"]) == 0
     assert cli.main(["web", "password", "--remove"]) == 0 and not webauth.has_password()
     assert cli.main(["web", "password", "--remove"]) == 0 and "No password was set" in capsys.readouterr().out
+
+
+def test_web_account_commands(monkeypatch, capsys, make_backup, root):
+    import io
+
+    monkeypatch.setattr("matchstick.settings.load", lambda: __import__("matchstick").settings.Settings(backup_dir=str(root)))
+    make_backup(UDID, name="Sam's iPhone")
+    webauth.set_password("correct horse")
+    monkeypatch.setattr("sys.stdin", io.StringIO("sams password\n"))
+    assert cli.main(["web", "account", "add", "sam", "--stdin"]) == 0
+    monkeypatch.setattr("sys.stdin", io.StringIO("boss password\n"))
+    assert cli.main(["web", "account", "add", "boss", "--admin", "--stdin"]) == 0
+    assert webauth.load().get("boss").admin and not webauth.load().get("sam").admin
+
+    assert cli.main(["web", "account", "assign", "sam", "Sam's iPhone"]) == 0  # by name, as everywhere else
+    assert webauth.load().owner_of(UDID) == "sam"
+    capsys.readouterr()
+    assert cli.main(["web", "account", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "admin" in out and "boss" in out and "sam" in out and "Sam's iPhone" in out
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("sams new password\n"))
+    assert cli.main(["web", "account", "password", "sam", "--stdin"]) == 0
+    assert webauth.check_login(webauth.load(), "sam", "sams new password")
+    assert cli.main(["web", "account", "unassign", UDID]) == 0 and webauth.load().owner_of(UDID) == ""
+    assert cli.main(["web", "account", "remove", "ghost"]) != 0
+    assert cli.main(["web", "account", "remove", "admin"]) != 0
+    assert cli.main(["web", "account", "remove", "sam"]) == 0 and webauth.load().get("sam") is None

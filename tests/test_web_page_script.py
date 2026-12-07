@@ -1,0 +1,207 @@
+"""Run the web page's own JavaScript against a stand-in for the browser.
+
+There is no browser in the test environment, but Qt ships a JavaScript engine. It predates
+``async``/``await``, so those two words are stripped and the stand-in ``fetch`` answers at once;
+everything else is the script exactly as it is served. This catches what the HTTP tests cannot:
+a typo in the page, a field the script expects and the server does not send, a button that posts
+the wrong thing.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+import pytest
+
+from matchstick import web
+
+QtQml = pytest.importorskip("PySide6.QtQml")
+QtCore = pytest.importorskip("PySide6.QtCore")
+
+from conftest import OTHER, UDID  # noqa: E402
+
+BROWSER = r"""
+var posts = [], reloaded = false, serverState = null, elements = {}, answer = { status: 200, ok: true, body: { message: 'ok' } };
+function Node(tag) {
+  this.tag = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.hidden = false;
+  this.textContent = ''; this.className = ''; this.value = ''; this.checked = false; this.disabled = false;
+  this.classList = { add: function () {}, remove: function () {} };
+}
+Node.prototype.append = function () { for (var i = 0; i < arguments.length; i++) this.children.push(arguments[i]); };
+Node.prototype.replaceChildren = function () { this.children = Array.prototype.slice.call(arguments); };
+Node.prototype.setAttribute = function (k, v) { this.attrs[k] = v; if (k === 'value') this.value = v; };
+Node.prototype.addEventListener = function (k, f) { this.listeners[k] = f; };
+Node.prototype.select = function () {};
+function byId(id) { return (elements[id] = elements[id] || new Node(id)); }
+var document = {
+  hidden: false,
+  createElement: function (tag) {
+    var node = new Node(tag);
+    if (tag === 'select') Object.defineProperty(node, 'value', { get: function () { return this.children.length ? this.children[0].value : ''; } });
+    return node;
+  },
+  querySelector: function (selector) { return byId(selector.replace('#', '')); },
+  getElementById: byId,
+  addEventListener: function () {},
+};
+var location = { reload: function () { reloaded = true; } };
+function setInterval() {} function setTimeout() {} function clearTimeout() {}
+function confirm() { return true; }
+function fetch(path, options) {
+  if (options && options.method === 'POST') {
+    posts.push([path, JSON.parse(options.body)]);
+    return { status: answer.status, ok: answer.ok, json: function () { return answer.body; } };
+  }
+  return { status: 200, ok: true, json: function () { return serverState; } };
+}
+function text(node) {
+  if (typeof node === 'string') return node;
+  var out = node.textContent || '';
+  if (node.attrs && node.attrs.placeholder) out += ' [' + node.attrs.placeholder + ']';
+  for (var i = 0; i < node.children.length; i++) out += ' ' + text(node.children[i]);
+  return out;
+}
+function find(node, tag, label, found) {
+  found = found || [];
+  if (typeof node === 'string') return found;
+  if (node.tag === tag && (label === undefined || text(node).indexOf(label) >= 0)) found.push(node);
+  for (var i = 0; i < node.children.length; i++) find(node.children[i], tag, label, found);
+  return found;
+}
+"""
+
+
+class Page:
+    """One of the two pages, loaded into the engine with a pretend server behind it."""
+
+    def __init__(self, html: str, state: dict | None = None) -> None:
+        self._app = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
+        self.engine = QtQml.QJSEngine()
+        self.run(BROWSER)
+        self.run(f"serverState = {json.dumps(state)};")
+        script = re.search(r'<script nonce="__NONCE__">(.*?)</script>', html, re.S).group(1)
+        self.run(re.sub(r"\b(async|await)\s+", "", script))
+
+    def run(self, code: str):
+        result = self.engine.evaluate(code)
+        assert not result.isError(), f"line {result.property('lineNumber').toInt()}: {result.toString()}"
+        return result.toVariant()
+
+    def text(self, element: str) -> str:
+        return self.run(f"text(byId({json.dumps(element)}))")
+
+    def hidden(self, element: str) -> bool:
+        return bool(self.run(f"byId({json.dumps(element)}).hidden"))
+
+    def click(self, element: str, label: str, nth: int = 0) -> None:
+        self.run(f"find(byId({json.dumps(element)}), 'button', {json.dumps(label)})[{nth}].listeners.click();")
+
+    def type(self, element: str, placeholder: str, value: str, nth: int = 0) -> None:
+        self.run(
+            f"find(byId({json.dumps(element)}), 'input').filter(function (n) {{ return (n.attrs.placeholder || '')"
+            f".indexOf({json.dumps(placeholder)}) >= 0; }})[{nth}].value = {json.dumps(value)};"
+        )
+
+    def posts(self) -> list:
+        return json.loads(self.run("(function () { var p = JSON.stringify(posts); posts = []; return p; })()"))
+
+
+def a_device(udid: str, name: str, owner=None, **more) -> dict:
+    return {
+        "udid": udid, "name": name, "model": "iPhone 13", "ios_version": "18.5", "visible": True, "routes": ["Wi-Fi"],
+        "address": "192.168.1.42", "paired": True, "trusted": True, "wifi_enabled": True, "will_encrypt": False, "note": "",
+        "busy": False, "owner": owner, "incomplete": False, "schedule": None,
+        "backup": {"date": "2026-01-01T10:00:00+00:00", "size": 1000, "encrypted": False, "full": True, "apps": 3, "path": "/b"},
+        **more,
+    }
+
+
+def a_state(**more) -> dict:
+    return {
+        "version": "0", "host": "server", "now": "2026-01-01T12:00:00+00:00", "backup_dir": "/backups", "backup_dir_warning": "",
+        "free_space": 5_000_000_000, "devices": [], "scanning": False, "scanned": True, "scan_error": "", "run": None,
+        "busy_elsewhere": False, "history": [], "schedule_log": [], "notify_command": True, "login": False, "account": None,
+        "accounts": None, **more,
+    }
+
+
+def admin_state() -> dict:
+    return a_state(
+        login=True, account={"name": "admin", "admin": True},
+        devices=[a_device(UDID, "Sam's iPhone", owner="sam"), a_device(OTHER, "Kitchen iPad", owner="")],
+        accounts=[
+            {"name": "admin", "admin": True, "devices": []},
+            {"name": "sam", "admin": False, "devices": [{"udid": UDID, "name": "Sam's iPhone"}]},
+        ],
+    )
+
+
+def test_the_open_page_draws_devices_and_no_account_sections():
+    page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone")]))
+    assert "Sam's iPhone" in page.text("devices") and "Back up now" in page.text("devices")
+    assert page.hidden("account") and page.hidden("admin") and page.hidden("logout")
+    page.click("devices", "Back up now")
+    assert page.posts() == [["/api/backup", {"udid": UDID, "mode": "auto", "route": "wifi"}]]
+
+
+def test_the_admin_manages_accounts_from_the_page():
+    page = Page(web.PAGE, admin_state())
+    assert not page.hidden("account") and not page.hidden("admin") and not page.hidden("logout")
+    assert "account: sam" in page.text("devices") and "no account" in page.text("devices")
+    listed = page.text("accounts")
+    assert "sam" in listed and "Sam's iPhone" in listed and "Add an account" in listed
+
+    page.click("accounts", "Take away")
+    assert page.posts() == [["/api/accounts", {"action": "unassign", "udid": UDID}]]
+    page.click("accounts", "Give this device", nth=1)  # on sam's card: the only device that is not sam's
+    assert page.posts() == [["/api/accounts", {"action": "assign", "udid": OTHER, "name": "sam"}]]
+    page.type("accounts", "New password for sam", "sams new password")
+    page.click("accounts", "Set password", nth=1)
+    assert page.posts() == [["/api/accounts", {"action": "password", "name": "sam", "password": "sams new password"}]]
+    page.click("accounts", "Remove account")  # only sam has the button: not admin, not yourself
+    assert page.posts() == [["/api/accounts", {"action": "remove", "name": "sam"}]]
+
+    page.type("accounts", "Name (small letters", "kim")
+    page.type("accounts", "Password (8 characters", "kims password")
+    page.click("accounts", "Add account")
+    assert page.posts() == [["/api/accounts", {"action": "add", "name": "kim", "password": "kims password", "admin": False}]]
+
+    page.type("me", "Current password", "old one")
+    page.type("me", "New password", "new password")
+    page.click("me", "Change password")
+    assert page.posts() == [["/api/password", {"current": "old one", "new": "new password"}]]
+
+
+def test_an_ordinary_account_sees_its_devices_and_no_account_management():
+    state = a_state(login=True, account={"name": "kim", "admin": False}, busy_elsewhere=True)
+    page = Page(web.PAGE, state)
+    assert "No device belongs to your account yet" in page.text("devices")
+    assert "backing up another device" in page.text("scan")
+    assert not page.hidden("account") and page.hidden("admin") and "kim" in page.text("me")
+    assert page.text("accounts").strip() == ""
+
+    state["devices"] = [a_device(UDID, "Kim's iPhone")]
+    page = Page(web.PAGE, state)
+    assert "Kim's iPhone" in page.text("devices") and "account:" not in page.text("devices")
+    assert page.run("find(byId('devices'), 'button', 'Back up now')[0].attrs.disabled") == ""  # waits for the other backup
+
+
+def test_a_signed_out_answer_sends_the_browser_back_to_the_sign_in_page():
+    page = Page(web.PAGE, admin_state())
+    page.run("answer = { status: 401, ok: false, body: { error: 'Sign in first.' } };")
+    page.click("accounts", "Take away")
+    assert page.run("reloaded") is True
+
+
+def test_the_sign_in_page_posts_the_name_and_password():
+    page = Page(web.LOGIN_PAGE)
+    page.run("byId('username').value = ' Sam '; byId('password').value = 'sams password';")
+    page.run("byId('login').listeners.submit({ preventDefault: function () {} });")
+    assert page.posts() == [["/api/login", {"username": "Sam", "password": "sams password"}]]
+    assert page.run("reloaded") is True
+
+    page = Page(web.LOGIN_PAGE)
+    page.run("answer = { status: 401, ok: false, body: { error: 'Wrong name or password.' } };")
+    page.run("byId('login').listeners.submit({ preventDefault: function () {} });")
+    assert page.run("byId('problem').textContent") == "Wrong name or password." and page.run("reloaded") is False

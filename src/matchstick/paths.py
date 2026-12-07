@@ -38,8 +38,13 @@ def settings_file() -> Path:
     return config_dir() / "settings.json"
 
 
+def web_accounts_file() -> Path:
+    """The web page's accounts (password hashes, devices) and session secret; readable by its owner only."""
+    return config_dir() / "web-accounts.json"
+
+
 def web_auth_file() -> Path:
-    """The web page's password hash and session secret; readable by its owner only."""
+    """Where an earlier version kept a single password; read once and carried into `web_accounts_file`."""
     return config_dir() / "web-auth.json"
 
 

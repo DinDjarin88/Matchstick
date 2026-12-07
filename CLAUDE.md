@@ -100,8 +100,8 @@ matchstick doctor                     # readiness of this machine
 | `known_devices.py` | Remembered names, last Wi-Fi address, a hand-set address, and the wireless pairing record per device. |
 | `doctor.py`, `notify.py`, `settings.py`, `paths.py`, `store.py` | Readiness checks, notify-send, settings, XDG paths, locked JSON files. |
 | `web.py` | The page for servers: stdlib `http.server` plus an asyncio thread. `WebApp` holds state (last discovery, the current `Run`, history); `spawn_backup` runs the backup with `on_stderr` (passcode prompt) and `on_process` (bytes written via `/proc/<pid>/io`). `--tailscale` binds to `tailscale ip -4`. Same-origin checks on every POST. `PAGE` is the whole HTML/CSS/JS; `LOGIN_PAGE` is served in its place until the browser has signed in. |
-| `webauth.py` | The page's optional login: scrypt password hash and cookie-signing secret in `paths.web_auth_file()`, stateless signed session cookies, a per-address `Throttle` on wrong passwords. Read on every request, so `web password` needs no restart. Off while no password is set. |
-| `cli.py` | argparse front end. `backup --json` is the process the window and the scheduler spawn. `web serve|install|password|status|uninstall`. |
+| `webauth.py` | The page's optional login. Accounts in `paths.web_accounts_file()`: scrypt password hash, admin flag and owned device UDIDs per account, plus the cookie-signing secret. `admin` is the default account and always exists while the login is on; other accounts see only their devices (`Account.may_use`, enforced in `WebApp.state(viewer)` and the POST routes). Stateless signed session cookies keyed to the account's salt, a per-address `Throttle`. Read on every request, so CLI changes need no restart. An older single-password `web-auth.json` is read as the admin account. A damaged accounts file fails closed. |
+| `cli.py` | argparse front end. `backup --json` is the process the window and the scheduler spawn. `web serve|install|password|account|status|uninstall`. |
 | `gui/` | `main_window.py` (glue), `controller.py` (DeviceMonitor, BackupController over QProcess), one file per page, `backend.py` (real and demo backends), `bridge.py` (asyncio thread to Qt). |
 
 Upstream sources this was ported from, for reference when adding features:
@@ -176,6 +176,7 @@ fixes it, relax the pin after checking with that function.
 - Tray icon / autostart so progress of timer-driven runs is visible while they happen.
 - Packaging: AppImage or Flatpak (USB and mDNS access need portal/permission work; mind NOTICE.md).
 - The web page (`web.py`) is read-mostly: schedules and settings are shown, not edited there.
-  Its JavaScript has only been exercised by hand in a phone browser, never by an automated test.
+  `tests/test_web_page_script.py` runs its JavaScript in Qt's engine against a stand-in DOM (no
+  layout, no CSS, `async`/`await` stripped); a real browser has only been tried by hand.
 - Reaching a wirelessly paired device at a fixed address (no Bonjour): `UserspaceRsdTunnel` takes a
   `provider_factory` for exactly that.

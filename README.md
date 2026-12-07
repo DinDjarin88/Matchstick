@@ -176,12 +176,29 @@ only devices on your tailnet can open it. Without it the page listens on `127.0.
 
 Until you set a password there is no login: anyone who can reach the page can start or stop a
 backup and see device names. `matchstick web password` asks for one (at least 8 characters)
-and switches the login on at once, without a restart; `web password --remove` switches it off.
-A browser stays signed in for 30 days, setting a new password signs every browser out, and after
-five wrong passwords an address has to wait before it may try again. The password is kept only as
-a salted scrypt hash in `~/.config/matchstick/web-auth.json`. The page itself is plain HTTP: a
-tailnet encrypts it for you, but on an ordinary home network the password crosses the network
-unencrypted, so pick one you use nowhere else. With or without a password, never put the page on
+and switches the login on at once, without a restart. That password belongs to the account called
+`admin`, which always exists while the login is on, sees every device and manages the others.
+
+More people can get their own account, each seeing and backing up only its own devices:
+
+```bash
+matchstick web account add sam                 # asks for sam's password; add --admin for a second admin
+matchstick web account assign sam "Sam's iPhone"   # a device belongs to one account at most
+matchstick web account list | password NAME | unassign DEVICE | remove NAME
+```
+
+An admin can do the same from the page, under *Accounts*, and everyone can change their own
+password there. An ordinary account never sees another account's devices, backups or runs; while
+somebody else's backup is running it is only told that the server is busy. A device that belongs
+to nobody is seen by admins only. Removing an account leaves its devices and backups in place.
+`web password --remove` switches the login off again once the other accounts are removed.
+
+A browser stays signed in for 30 days, a new password signs that account out everywhere, and
+after five wrong passwords an address has to wait before it may try again. Passwords are kept
+only as salted scrypt hashes in `~/.config/matchstick/web-accounts.json`. Accounts are for the
+web page: anyone with a shell on the server can still run every `matchstick` command. The page
+itself is plain HTTP: a tailnet encrypts it for you, but on an ordinary home network passwords
+cross the network unencrypted, so pick ones used nowhere else. With or without a password, never put the page on
 a public address. For HTTPS and a hostname on a tailnet, `tailscale serve 8787` in front
 of it works too (run with `--host 127.0.0.1` then). `web install` writes a systemd user service,
 `matchstick-web.service`; as with the timer, `loginctl enable-linger $USER` keeps it alive while you
@@ -261,7 +278,9 @@ matchstick settings [--backup-dir DIR] [--notifications on|off] [--stall-timeout
                         [--notify-command COMMAND] [--test-notification]
 matchstick doctor
 matchstick web serve|install [--tailscale] [--host H] [--port P]   a page for phones (see "Running on a server")
-matchstick web password [--remove] [--stdin]                       the password the page asks for
+matchstick web password [--remove] [--stdin]                       the admin password; switches the login on
+matchstick web account list | add NAME [--admin] | remove NAME | password NAME
+matchstick web account assign NAME DEVICE | unassign DEVICE           accounts with their own devices
 matchstick web status | uninstall
 ```
 
