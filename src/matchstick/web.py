@@ -1182,6 +1182,8 @@ button:disabled { opacity:.45; cursor:default; }
 .fact span { display:block; font-size:12px; color:var(--muted); }
 .fact b { font-weight:500; font-size:14px; overflow-wrap:anywhere; }
 .fact.wide { grid-column:1 / -1; }
+.copy { cursor:copy; }
+.copy:hover { text-decoration:underline dotted; text-underline-offset:3px; }
 @media (max-width:480px) { .device { flex-direction:column; align-items:stretch; } }
 .toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:var(--ink); color:var(--bg); padding:10px 16px; border-radius:10px; font-size:14px; opacity:0; transition:opacity .3s; pointer-events:none; max-width:90vw; }
 .toast.show { opacity:.95; }
@@ -1241,6 +1243,60 @@ function el(tag, attrs, ...kids) {
   }
   for (const kid of kids) if (kid !== null && kid !== undefined) n.append(kid);
   return n;
+}
+// A part of the page is redrawn only when what it shows has changed, and never while something in
+// it is selected or a "Value copied" notice is up: the two-second refresh used to rebuild
+// everything, which dropped the selection and closed whatever was open.
+const drawn = {};
+let holdUntil = 0;
+function selectionIn(box) {
+  const s = document.getSelection ? document.getSelection() : null;
+  if (!s || s.isCollapsed || !s.rangeCount) return false;
+  return box.contains(s.anchorNode) || box.contains(s.focusNode);
+}
+function put(box, kids) {
+  kids = kids.filter((k) => k !== null && k !== undefined);
+  const shown = kids.map((k) => (typeof k === 'string' ? k : k.outerHTML)).join('\u0000');
+  if (drawn[box.id] === shown) return;
+  if (selectionIn(box) || Date.now() < holdUntil) return;  // the next refresh tries again
+  drawn[box.id] = shown;
+  box.replaceChildren(...kids);
+}
+// Click a value to copy it. The page is plain HTTP, where browsers withhold the clipboard API,
+// so the older way (select a hidden field, ask the browser to copy) is the one that usually runs.
+function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      const done = navigator.clipboard.writeText(text);
+      if (done && done.catch) done.catch(() => {});
+      return true;
+    }
+  } catch (e) {}
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.setAttribute('readonly', '');
+  field.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px';
+  document.body.append(field);
+  field.select();
+  if (field.setSelectionRange) field.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  field.remove();
+  return ok;
+}
+function copyable(node, value) {
+  node.className = (node.className ? node.className + ' ' : '') + 'copy';
+  node.setAttribute('title', 'Click to copy');
+  node.addEventListener('click', () => {
+    const s = document.getSelection ? document.getSelection() : null;
+    if (node.copying || (s && !s.isCollapsed)) return;  // selecting text by hand is not a click
+    const was = node.textContent, ok = copyText(String(value));
+    node.copying = true;
+    holdUntil = Date.now() + 1200;
+    node.textContent = ok ? 'Value copied' : 'Could not copy';
+    setTimeout(() => { node.textContent = was; node.copying = false; }, 1000);
+  });
+  return node;
 }
 // The picture of a device. Its body is drawn here to the model's shape (tablet, home button,
 // notch or island), unless the server has a picture of that model. Its screen shows the device's
@@ -1308,7 +1364,7 @@ function facts(d) {
   add('Battery', x.battery !== undefined ? x.battery + '%' + (x.charging === 'yes' ? ', charging' : '') : '');
   add('Serial number', x.serial);
   add('Model number', x.model_number ? x.model_number + (x.region ? ' ' + x.region : '') : '');
-  add('Identifier', d.product_type);
+  add('Model identifier', d.product_type);
   add('IMEI', x.imei);
   add('Wi-Fi address', x.wifi_mac);
   add('Bluetooth', x.bluetooth_mac);
@@ -1389,9 +1445,14 @@ async function refresh() {
   }
 }
 
+let logOpen = false;  // whether "What has happened" is open, kept across redraws
+function stat(value, label) {
+  const b = el('b', { text: value });
+  return el('div', { class: 'stat' }, value === '—' ? b : copyable(b, value), el('span', { text: label }));
+}
 function renderRun(run) {
-  const box = $('#run'); box.replaceChildren();
-  if (!run || !run.active) return;
+  const box = $('#run');
+  if (!run || !run.active) { put(box, []); return; }
   const card = el('div', { class: 'card' + (run.passcode_wanted ? ' passcode' : '') });
   card.append(el('div', { class: 'row' },
     el('div', {}, el('div', { class: 'name', text: 'Backing up ' + run.name }),
@@ -1402,26 +1463,27 @@ function renderRun(run) {
   const bar = el('div', { class: 'bar' + (run.percent <= 0 ? ' pulse' : '') }, el('div', { style: 'width:' + Math.max(0, Math.min(100, run.percent)) + '%' }));
   card.append(bar);
   card.append(el('div', { class: 'stats' },
-    el('div', { class: 'stat' }, el('b', { text: run.percent > 0 ? run.percent.toFixed(0) + '%' : '—' }), el('span', { text: 'device progress' })),
-    el('div', { class: 'stat' }, el('b', { text: bytes(run.written) }), el('span', { text: 'written so far' })),
-    el('div', { class: 'stat' }, el('b', { text: run.rate ? bytes(run.rate) + '/s' : '—' }), el('span', { text: 'current speed' })),
-    el('div', { class: 'stat' }, el('b', { text: dur(run.elapsed) }), el('span', { text: 'elapsed' })),
-    el('div', { class: 'stat' }, el('b', { text: run.eta_seconds === null ? '—' : 'about ' + dur(run.eta_seconds) }), el('span', { text: 'time left (estimate)' })),
-    el('div', { class: 'stat' }, el('b', { text: run.eta_at ? clock(run.eta_at) : '—' }), el('span', { text: 'finishing around' }))));
+    stat(run.percent > 0 ? run.percent.toFixed(0) + '%' : '—', 'device progress'),
+    stat(bytes(run.written), 'written so far'),
+    stat(run.rate ? bytes(run.rate) + '/s' : '—', 'current speed'),
+    stat(dur(run.elapsed), 'elapsed'),
+    stat(run.eta_seconds === null ? '—' : 'about ' + dur(run.eta_seconds), 'time left (estimate)'),
+    stat(run.eta_at ? clock(run.eta_at) : '—', 'finishing around')));
   if (run.eta_seconds === null && !run.waiting && !run.passcode_wanted) card.append(el('div', { class: 'muted', text: 'The time left appears once the device has reported enough progress to judge its pace.' }));
-  const log = el('details', {}, el('summary', { text: 'What has happened' }), el('pre', { class: 'log', text: run.log.join('\n') }));
+  const log = el('details', { open: logOpen, ontoggle: () => { logOpen = !!log.open; } },
+    el('summary', { text: 'What has happened' }), el('pre', { class: 'log', text: run.log.join('\n') }));
   card.append(log);
-  box.append(card);
+  put(box, [card]);
 }
 
 function renderDevices(devices) {
-  const box = $('#devices'); box.replaceChildren();
+  const box = $('#devices'), cards = [];
   const busy = (state.run && state.run.active) || state.busy_elsewhere;
   if (!devices.length) {
     const none = state.account && !state.account.admin
       ? 'No device belongs to your account yet. Ask the admin of this server to give you one.'
       : (state.scanned ? 'No device is known yet. Trust one over a cable or import a pair record (matchstick trust import).' : 'Looking for devices…');
-    box.append(el('div', { class: 'card muted', text: none }));
+    put(box, [el('div', { class: 'card muted', text: none })]);
     return;
   }
   for (const d of devices) {
@@ -1436,8 +1498,8 @@ function renderDevices(devices) {
     if (d.incomplete) badges.append(el('span', { class: 'badge warn', text: 'unfinished backup' }));
 
     const grid = el('div', { class: 'facts' });
-    for (const [label, value] of facts(d)) grid.append(el('div', { class: 'fact' + (label === 'UDID' ? ' wide' : '') }, el('span', { text: label }), el('b', { text: value })));
-    const info = el('div', { class: 'about' }, el('div', { class: 'row' }, el('div', { class: 'name', text: d.name }), badges), grid);
+    for (const [label, value] of facts(d)) grid.append(el('div', { class: 'fact' + (label === 'UDID' ? ' wide' : '') }, el('span', { text: label }), copyable(el('b', { text: value }), value)));
+    const info = el('div', { class: 'about' }, el('div', { class: 'row' }, copyable(el('div', { class: 'name', text: d.name }), d.name), badges), grid);
     const x = d.details;
     if (x.capacity && x.free) {
       const used = Math.max(0, Math.min(100, 100 * (1 - Number(x.free) / Number(x.capacity))));
@@ -1459,18 +1521,20 @@ function renderDevices(devices) {
       if (d.incomplete) actions.append(el('button', { class: 'danger', disabled: !!busy, onclick: () => { if (confirm('Throw away what was saved so far and start the backup from the beginning?')) post('/api/backup', { udid: d.udid, mode: 'full', route, discard_incomplete: true }); } }, 'Start over'));
     }
     card.append(actions);
-    box.append(card);
+    cards.push(card);
   }
+  put(box, cards);
 }
 
 function renderHistory() {
-  const list = $('#history'); list.replaceChildren();
+  const list = $('#history'), lines = [];
   const items = [];
   for (const r of state.history) items.push({ date: r.finished, text: (r.ok ? 'Backed up ' : (r.cancelled ? 'Cancelled: ' : 'Failed: ')) + r.name + (r.ok ? ' in ' + dur(r.elapsed) + (r.written ? ', ' + bytes(r.written) : '') : (r.message ? ' — ' + r.message : '')), ok: r.ok });
   for (const e of state.schedule_log) items.push({ date: e.date, text: e.message, ok: e.ok });
   items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-  if (!items.length) list.append(el('li', { class: 'muted', text: 'Nothing yet.' }));
-  for (const i of items.slice(0, 20)) list.append(el('li', {}, el('span', { class: 'badge ' + (i.ok ? 'ok' : 'bad'), text: i.ok ? 'ok' : 'failed' }), el('span', { text: i.text }), el('span', { class: 'muted', text: ' · ' + when(i.date) })));
+  if (!items.length) lines.push(el('li', { class: 'muted', text: 'Nothing yet.' }));
+  for (const i of items.slice(0, 20)) lines.push(el('li', {}, el('span', { class: 'badge ' + (i.ok ? 'ok' : 'bad'), text: i.ok ? 'ok' : 'failed' }), el('span', { text: i.text }), el('span', { class: 'muted', text: ' · ' + when(i.date) })));
+  put(list, lines);
 }
 
 // The account forms are only rebuilt when what they show has changed, so that the two-second
@@ -1567,12 +1631,12 @@ function render() {
   renderRun(state.run);
   renderDevices(state.devices);
   $('#storage').hidden = state.backup_dir === null && !state.backup_dir_warning;
-  const f = $('#folder'); f.replaceChildren(...[
-    state.backup_dir === null ? null : el('div', { text: state.backup_dir }),
+  put($('#folder'), [
+    state.backup_dir === null ? null : copyable(el('div', { text: state.backup_dir }), state.backup_dir),
     el('div', { class: 'muted', text: state.free_space !== null ? bytes(state.free_space) + ' free' : '' }),
     state.backup_dir_warning ? el('div', { class: 'offline', text: state.backup_dir_warning }) : null,
     state.notify_command ? null : el('div', { class: 'muted', style: 'margin-top:6px', text: 'Tip: iOS asks for the passcode before each backup. Set a notify command (matchstick settings --notify-command) so scheduled runs can tell you.' }),
-  ].filter(Boolean));
+  ]);
   renderHistory();
   renderAccounts();
 }

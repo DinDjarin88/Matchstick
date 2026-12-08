@@ -33,7 +33,20 @@ Node.prototype.replaceChildren = function () { this.children = Array.prototype.s
 Node.prototype.setAttribute = function (k, v) { this.attrs[k] = v; if (k === 'value') this.value = v; };
 Node.prototype.addEventListener = function (k, f) { this.listeners[k] = f; };
 Node.prototype.select = function () {};
-function byId(id) { return (elements[id] = elements[id] || new Node(id)); }
+Node.prototype.remove = function () {};
+Node.prototype.contains = function (other) {
+  if (other === this) return true;
+  for (var i = 0; i < this.children.length; i++) if (typeof this.children[i] !== 'string' && this.children[i].contains(other)) return true;
+  return false;
+};
+// What a browser would hand back as the element's markup: enough of it to tell two drawings apart.
+Object.defineProperty(Node.prototype, 'outerHTML', { get: function () {
+  var kids = this.children.map(function (k) { return typeof k === 'string' ? k : k.outerHTML; }).join('');
+  return '<' + this.tag + ' ' + JSON.stringify([this.attrs, this.className, this.textContent, this.hidden, this.style.cssText || '']) + '>' + kids;
+} });
+function byId(id) { if (!elements[id]) { elements[id] = new Node(id); elements[id].id = id; } return elements[id]; }
+var copied = [], timers = [], selection = null, canCopy = true;
+var navigator = {}, window = { isSecureContext: false };
 var document = {
   hidden: false,
   createElement: function (tag) {
@@ -45,9 +58,12 @@ var document = {
   querySelector: function (selector) { return byId(selector.replace('#', '')); },
   getElementById: byId,
   addEventListener: function () {},
+  body: new Node('body'),
+  getSelection: function () { return selection; },
+  execCommand: function (what) { if (what === 'copy' && canCopy) { copied.push(document.body.children[document.body.children.length - 1].value); return true; } return false; },
 };
 var location = { reload: function () { reloaded = true; } };
-function setInterval() {} function setTimeout() {} function clearTimeout() {}
+function setInterval() {} function setTimeout(f) { timers.push(f); } function clearTimeout() {}
 function confirm() { return true; }
 function fetch(path, options) {
   if (options && options.method === 'POST') {
@@ -259,7 +275,7 @@ def test_a_device_card_shows_its_picture_and_what_is_known_about_it():
     page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone")]))
     card = page.text("devices")
     for fact in ("Model iPhone 13", "iOS 18.5 (22F76)", "Capacity 128 GB", "Free on device 32.0 GB", "Battery 81%, charging",
-                 "Serial number F2LXXXXXXX", "Model number MLPG3 X/A", "Identifier iPhone14,5", "Last seen now", f"UDID {UDID}",
+                 "Serial number F2LXXXXXXX", "Model number MLPG3 X/A", "Model identifier iPhone14,5", "Last seen now", f"UDID {UDID}",
                  "Backup size 1.0 KB", "Device storage: 96.0 GB used of 128 GB", "Connected", "81%"):
         assert fact in card, fact
     assert page.run(FRAME + ".className") == "phone notch lit"
@@ -327,3 +343,93 @@ def test_a_supplied_picture_of_the_model_replaces_the_drawing():
     inset = "find(" + FRAME + ", 'div').filter(function (n) { return /^screen/.test(n.className); })[0]"
     assert page.run(inset + ".style.cssText") == "left:6%;top:3%;width:88%;height:94%"
     assert page.run("find(" + inset + ", 'img')[0].attrs.src") == f"/api/picture/{UDID}/wallpaper?v=1"
+
+
+# -- redrawing only what changed, and copying a value by clicking it ---------------------------
+
+SERIAL = "find(byId('devices'), 'b').filter(function (n) { return n.textContent === 'F2LXXXXXXX' || n.was; })[0]"
+
+
+def refresh(page: Page, state: dict) -> None:
+    page.run(f"serverState = {json.dumps(state)};")
+    page.click("devices", "Back up now")  # any action ends with a refresh
+    page.posts()
+
+
+def test_an_unchanged_page_is_left_alone_so_a_selection_survives_the_refresh():
+    state = a_state(devices=[a_device(UDID, "Sam's iPhone")], history=[])
+    page = Page(web.PAGE, state)
+    page.run("var before = byId('devices').children[0], line = byId('history').children[0], folder = byId('folder').children[0];")
+    refresh(page, state)
+    assert page.run("byId('devices').children[0] === before && byId('history').children[0] === line && byId('folder').children[0] === folder")
+
+    state["devices"][0]["details"]["battery"] = "80"
+    refresh(page, state)
+    assert page.run("byId('devices').children[0] !== before") and "Battery 80%" in page.text("devices")
+    assert page.run("byId('folder').children[0] === folder")  # only the part that changed was redrawn
+
+
+def test_a_part_with_selected_text_is_not_redrawn_until_the_selection_is_gone():
+    state = a_state(devices=[a_device(UDID, "Sam's iPhone")])
+    page = Page(web.PAGE, state)
+    page.run(f"var before = byId('devices').children[0], picked = {SERIAL};")
+    page.run("selection = { isCollapsed: false, rangeCount: 1, anchorNode: picked, focusNode: picked };")
+    state["devices"][0]["details"]["battery"] = "80"
+    refresh(page, state)
+    assert page.run("byId('devices').children[0] === before") and "Battery 81%" in page.text("devices")
+    assert page.text("host") == "on server"  # the rest of the page still follows the server
+
+    page.run("selection = { isCollapsed: true, rangeCount: 1, anchorNode: picked, focusNode: picked };")
+    refresh(page, state)
+    assert "Battery 80%" in page.text("devices")
+
+
+def test_what_has_happened_stays_open_while_the_backup_card_updates():
+    run = {"udid": UDID, "name": "Sam's iPhone", "active": True, "status": "Backing up…", "route_used": "Network", "full": False,
+           "waiting": False, "passcode_wanted": False, "percent": 10.0, "written": 1000, "rate": 10.0, "elapsed": 5,
+           "eta_seconds": None, "eta_at": None, "log": ["Starting backup…"]}
+    state = a_state(devices=[a_device(UDID, "Sam's iPhone", busy=True)], run=run)
+    page = Page(web.PAGE, state)
+    details = "find(byId('run'), 'details')[0]"
+    assert page.run(details + ".attrs.open === undefined")
+    page.run(f"var d = {details}; d.open = true; d.listeners.toggle();")
+    state["run"] = {**run, "elapsed": 7, "log": ["Starting backup…", "Looking for the device…"]}
+    page.run(f"serverState = {json.dumps(state)};")
+    page.click("run", "Stop")
+    assert page.run(details + ".attrs.open === ''") and "Looking for the device…" in page.text("run")
+
+
+def test_clicking_a_value_copies_it_and_says_so_for_a_moment():
+    state = a_state(devices=[a_device(UDID, "Sam's iPhone")])
+    page = Page(web.PAGE, state)
+    page.run(f"var value = {SERIAL}; value.was = true; value.listeners.click();")
+    assert json.loads(page.run("JSON.stringify(copied)")) == ["F2LXXXXXXX"]
+    assert page.run("value.textContent") == "Value copied" and page.run("value.attrs.title") == "Click to copy"
+
+    page.run("value.listeners.click();")  # a second click while the notice is up copies nothing new
+    assert page.run("copied.length") == 1
+    state["devices"][0]["details"]["battery"] = "80"
+    refresh(page, state)  # and the refresh does not wipe the notice out
+    assert page.run("value.textContent") == "Value copied"
+
+    page.run("timers.forEach(function (f) { f(); }); timers = [];")
+    assert page.run("value.textContent") == "F2LXXXXXXX"
+
+    # Every fact can be copied, and so can the name and the backup folder.
+    assert page.run("find(byId('devices'), 'b').every(function (n) { return /copy/.test(n.className); })")
+    page.run("find(byId('folder'), 'div')[0].listeners.click();")
+    assert json.loads(page.run("JSON.stringify(copied)"))[-1] == "/backups"
+
+
+def test_selecting_by_hand_is_not_a_click_to_copy_and_a_refused_copy_says_so():
+    page = Page(web.PAGE, a_state(devices=[a_device(UDID, "Sam's iPhone")]))
+    page.run(f"var value = {SERIAL}; selection = {{ isCollapsed: false, rangeCount: 1, anchorNode: value, focusNode: value }};")
+    page.run("value.listeners.click();")
+    assert page.run("copied.length") == 0 and page.run("value.textContent") == "F2LXXXXXXX"
+
+    page.run("selection = null; canCopy = false; value.listeners.click();")
+    assert page.run("value.textContent") == "Could not copy"
+
+    page.run("navigator.clipboard = { writeText: function (t) { copied.push('api:' + t); } }; window.isSecureContext = true;")
+    page.run("timers.forEach(function (f) { f(); }); timers = []; value.listeners.click();")
+    assert json.loads(page.run("JSON.stringify(copied)")) == ["api:F2LXXXXXXX"]

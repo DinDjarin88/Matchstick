@@ -47,7 +47,7 @@ log (`MATCHSTICK_PHONE_LOG=1` copies the relevant lines into `paths.debug_log_fi
    server its own record (plug the phone into the server once; usbmuxd pairs and writes
    `/var/lib/lockdown/<UDID>.plist`, which also works over Wi-Fi). Route B in the README
    (importing another computer's record) is therefore only safe while that other computer is off
-   or its Apple service is stopped. The README does not say this yet.
+   or its Apple service is stopped (the README says so under route B).
 2. The phone going to sleep on battery: heartbeatd logs `kIOMessageSystemWillSleep`, sends
    "SleepyTime" and ends the loop. It must be charging for the whole first backup.
 
@@ -58,9 +58,11 @@ heartbeat from its own thread so a busy event loop cannot make a reply late.
 
 Device cards on the page (2026-12-07): `device._fill_from_values` and `_read_extras` collect
 `Device.details` (serial, model number, build, battery, capacity, free space and so on), remembered
-in `known_devices` so they show while the device is away. The battery and disk domains
-(`com.apple.mobile.battery`, `com.apple.disk_usage`) and their key names are from memory and have
-NOT been seen answering on hardware yet. The picture is an inline SVG drawn by `picture()` in
+in `known_devices` so they show while the device is away. The disk domain
+(`com.apple.disk_usage`) has been seen on hardware (2026-12-08): free space is
+`AmountRestoreAvailable`, which matches the device's own Settings; `TotalDataAvailable` is not free
+space (see `device.free_space_reported`). The battery domain (`com.apple.mobile.battery`) and its
+key names are still from memory. The picture is an inline SVG drawn by `picture()` in
 `web.PAGE` from the product identifier's shape; it is not a product photo.
 
 Known and not fixed: the phone-log recorder stops capturing after an in-process restart; the

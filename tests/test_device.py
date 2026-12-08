@@ -641,7 +641,8 @@ def test_what_a_device_says_about_itself_is_read_and_remembered(sandbox):
             if domain == "com.apple.mobile.battery":
                 return {"BatteryCurrentCapacity": 81, "BatteryIsCharging": True}
             if domain == "com.apple.disk_usage":
-                return {"TotalDiskCapacity": 128_000_000_000, "TotalDataAvailable": 32_000_000_000}
+                return {"TotalDiskCapacity": 128_000_000_000, "TotalDataAvailable": 110_000_000_000,
+                        "AmountRestoreAvailable": 32_000_000_000, "AmountDataAvailable": 20_000_000_000}
             raise RuntimeError("not asked for")
 
     class Silent:
@@ -670,3 +671,17 @@ def test_what_a_device_says_about_itself_is_read_and_remembered(sandbox):
     known_devices.remember([later])
     kept = known_devices.load()[UDID].details
     assert kept["serial"] == "F2LXXXXXXX" and kept["capacity"] == "128000000000"
+
+
+def test_free_space_is_the_figure_the_devices_own_settings_show():
+    """What an iPhone 13 really answered while its Settings said 241 GB of 256 GB used."""
+    seen = {
+        "AmountDataAvailable": 8643391488, "AmountDataReserved": 209715200, "AmountRestoreAvailable": 15944253440,
+        "TotalDataAvailable": 225268969472, "TotalDataCapacity": 248775639040, "TotalDiskCapacity": 256000000000,
+        "TotalSystemAvailable": 0, "TotalSystemCapacity": 7091146752,
+    }
+    assert device.free_space_reported(seen) == 15944253440
+    assert device.free_space_reported({"TotalDiskCapacity": 64_000_000_000, "AmountDataAvailable": 5_000_000_000}) == 5_000_000_000
+    assert device.free_space_reported({"TotalDiskCapacity": 64_000_000_000, "TotalDataAvailable": 60_000_000_000}) is None
+    assert device.free_space_reported({"TotalDiskCapacity": 64_000_000_000, "AmountRestoreAvailable": 99_000_000_000}) is None
+    assert device.free_space_reported({}) is None

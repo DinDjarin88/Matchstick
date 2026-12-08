@@ -309,6 +309,22 @@ async def capture_home_screen(lockdown: Any, udid: str) -> bool:
         return True
     return False
 
+def free_space_reported(disk: dict[str, Any]) -> Optional[int]:
+    """Free space out of the device's ``com.apple.disk_usage`` answer, as its own Settings shows it.
+
+    Seen on an iPhone 13 (iOS 18.5) whose Settings said 241 GB of 256 GB used: AmountRestoreAvailable
+    was 15.9 GB (the match: free plus what iOS can reclaim), AmountDataAvailable 8.6 GB (strictly
+    free), and TotalDataAvailable 225 GB, which is not free space at all and must not be used.
+    """
+    capacity = disk.get("TotalDiskCapacity")
+    for key in ("AmountRestoreAvailable", "AmountDataAvailable"):
+        value = disk.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            if not capacity or value <= capacity:
+                return int(value)
+    return None
+
+
 async def _read_extras(lockdown: Any, device: Device) -> None:
     """Battery and storage, which the device only tells a computer it trusts. Best effort, and quick."""
 
@@ -322,9 +338,9 @@ async def _read_extras(lockdown: Any, device: Device) -> None:
             disk = await lockdown.get_value("com.apple.disk_usage") or {}
             if disk.get("TotalDiskCapacity"):
                 device.details["capacity"] = str(int(disk["TotalDiskCapacity"]))
-            free = disk.get("TotalDataAvailable", disk.get("AmountDataAvailable"))
+            free = free_space_reported(disk)
             if free is not None:
-                device.details["free"] = str(int(free))
+                device.details["free"] = str(free)
 
     with contextlib.suppress(Exception):
         await asyncio.wait_for(read(), timeout=5)

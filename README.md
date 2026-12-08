@@ -57,7 +57,7 @@ and only the first needs a cable at this computer.
    `matchstick wifi on`.
 3. Unplug it. From now on it shows up whenever it is on the same network as the computer.
 
-### B. From a computer that already trusts it (best for a server)
+### B. From a computer that already trusts it (no cable at this computer)
 
 Trust is a small file, the *pair record*, and the device accepts it from any computer. If the
 device has ever been plugged into a Mac, a Windows PC or another Linux machine and trusted there,
@@ -87,6 +87,13 @@ matchstick devices
 
 Keep the file's name: it is how Matchstick knows which device the record is for. The record lets its
 holder reach the device, so move it over a secure channel and delete stray copies.
+
+A copied record makes the two computers one and the same to the device, and the device keeps a
+connection to only one of them at a time. While the other computer is on and running Apple's
+software (iTunes, Apple Devices, Finder), it takes the connection over every so often and a
+backup running here stops mid-way. Use a copied record only if that computer stays off, or its
+Apple service is stopped, during backups. Otherwise give this computer a record of its own: plug
+the device into it once (route A), after which it works over Wi-Fi too.
 
 ### C. No cable anywhere (iOS 27 and later, experimental)
 
